@@ -1,13 +1,43 @@
 //! User settings, kept as JSON in %APPDATA%\agent-pill\settings.json.
 
+use crate::usage::{ANTIGRAVITY, CLAUDE, CODEX, N, OPENCODE, PROVIDER_IDS};
 use serde::{Deserialize, Serialize};
-use crate::usage::N;
 use std::path::PathBuf;
+
+pub const DEFAULT_PROVIDER_ORDER: [u8; N] = [CLAUDE, ANTIGRAVITY, CODEX, OPENCODE];
 
 /// Reads the provider switches; files from older versions have fewer, the new ones start on.
 fn providers<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[bool; N], D::Error> {
     let v: Vec<bool> = Vec::deserialize(d)?;
     Ok(std::array::from_fn(|i| v.get(i).copied().unwrap_or(true)))
+}
+
+fn default_provider_order() -> [u8; N] {
+    DEFAULT_PROVIDER_ORDER
+}
+
+fn deserialize_provider_order<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[u8; N], D::Error> {
+    let raw: Vec<String> = Vec::deserialize(d)?;
+    let mut out = Vec::with_capacity(N);
+    for id in raw {
+        if let Some(i) = PROVIDER_IDS.iter().position(|&p| p == id) {
+            let p = i as u8;
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    for p in DEFAULT_PROVIDER_ORDER {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    Ok(std::array::from_fn(|i| out[i]))
+}
+
+fn serialize_provider_order<S: serde::Serializer>(order: &[u8; N], s: S) -> Result<S::Ok, S::Error> {
+    let ids: Vec<&str> = order.iter().map(|&i| PROVIDER_IDS[i as usize]).collect();
+    ids.serialize(s)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -21,6 +51,12 @@ pub struct Card {
 pub struct Settings {
     #[serde(deserialize_with = "providers")]
     pub providers: [bool; N], // claude, codex, opencode, antigravity
+    #[serde(
+        default = "default_provider_order",
+        deserialize_with = "deserialize_provider_order",
+        serialize_with = "serialize_provider_order"
+    )]
+    pub provider_order: [u8; N],
     pub cards: Vec<Card>,
     pub limits_as: String,   // "used" | "left"
     pub limit_focus: String, // "smart" | "most" | "session" | "week"
@@ -64,6 +100,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             providers: [true; N],
+            provider_order: DEFAULT_PROVIDER_ORDER,
             cards: CARDS.iter().map(|id| Card { id: id.to_string(), on: true }).collect(),
             limits_as: "used".into(),
             limit_focus: "smart".into(),
@@ -113,5 +150,23 @@ impl Settings {
     pub fn save(&self) -> std::io::Result<()> {
         std::fs::create_dir_all(app_dir())?;
         std::fs::write(app_dir().join("settings.json"), serde_json::to_string_pretty(self)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_order_defaults_and_roundtrips() {
+        let legacy: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.provider_order, [CLAUDE, ANTIGRAVITY, CODEX, OPENCODE]);
+
+        let custom: Settings = serde_json::from_str(r#"{"provider_order":["codex","antigravity"]}"#).unwrap();
+        assert_eq!(custom.provider_order, [CODEX, ANTIGRAVITY, CLAUDE, OPENCODE]);
+
+        let json = serde_json::to_string(&custom).unwrap();
+        let back: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.provider_order, custom.provider_order);
     }
 }

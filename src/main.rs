@@ -62,8 +62,10 @@ struct Shared {
     pill_rect: Option<PillRect>,
     settings: Settings,
     settings_changed: bool,
-    claude_limits: limits::ClaudeLimits,
-    limits_due: bool,
+    claude_limits: limits::PlanLimits,
+    claude_limits_due: bool,
+    agy_limits: limits::PlanLimits,
+    agy_limits_due: bool,
     panel_open: bool,
     save_now: bool,
     saved: bool,
@@ -198,6 +200,14 @@ fn add_days(into: &mut Days, from: &Days) {
 
 // ---------------------------------------------------------------- background threads
 
+struct CachedStats {
+    day: NaiveDate,
+    today_cost: f64,
+    used_recently: [bool; N],
+    periods: [stats::Period; 4],
+    activity: stats::Activity,
+}
+
 fn scan_loop(state: State) {
     let mut settings = state.lock().unwrap().settings.clone();
     let mut sc = Scanner::new(prices::Prices::load(settings.price_updates));
@@ -208,7 +218,16 @@ fn scan_loop(state: State) {
     let mut limit_alerted: HashSet<String> = HashSet::new();
     let mut budget_alerted: Option<NaiveDate> = None;
     let mut first = true;
+    let mut hist_dirty = true;
+    let mut cached: Option<CachedStats> = None;
+    let mut last_snap_sig: Option<(
+        Vec<(u8, i64, u64)>,
+        (i64, Option<String>, i64, Option<String>, i64, usize),
+        (Option<String>, Option<String>, usize),
+        [bool; N],
+    )> = None;
     loop {
+        let mut settings_dirty = false;
         let changed = {
             let mut s = state.lock().unwrap();
             if std::mem::take(&mut s.settings_changed) { Some(s.settings.clone()) } else { None }
@@ -216,8 +235,10 @@ fn scan_loop(state: State) {
         if let Some(new) = changed {
             if new.history_dir != settings.history_dir {
                 hist = Hist::load(&new.history_dir);
+                hist_dirty = true;
             }
             settings = new;
+            settings_dirty = true;
         }
         // a new price list prices every log again
         if prices_checked.elapsed() > Duration::from_secs(6 * 3600) {
@@ -226,96 +247,151 @@ fn scan_loop(state: State) {
             if p.fingerprint != sc.prices().fingerprint && !p.is_empty() {
                 sc = Scanner::new(p);
                 first = true;
+                hist_dirty = true;
             }
         }
-        sc.poll();
+        let logs_changed = sc.poll();
         let enabled = settings.providers;
         let now = now_ms();
 
         // finished turns
-        for t in sc.all_turns() {
-            let before = was_working.insert(t.key.clone(), t.working).unwrap_or(false);
-            if !first && before && !t.working && settings.finish_alert && enabled[t.provider as usize]
-                && t.turn_end - t.turn_start >= settings.finish_min_s * 1000
-            {
-                let secs = (t.turn_end - t.turn_start) / 1000;
-                notify(format!("{} ✓ done", NAMES[t.provider as usize]), format!("{} · after {}:{:02}", t.project, secs / 60, secs % 60));
-            }
-        }
-        if was_working.len() > 2 * sc.turns.len() + 64 {
-            let keys: HashSet<&String> = sc.all_turns().map(|t| &t.key).collect();
-            was_working.retain(|k, _| keys.contains(k));
-        }
-        first = false;
-
-        // history: logs merged with the saved file
-        hist.merged = history::merge(&hist.own, &sc.days());
-        let save_now = std::mem::take(&mut state.lock().unwrap().save_now);
-        if save_now || last_save.elapsed() >= SAVE_EVERY || (!hist.saved_once && hist.error.is_none()) {
-            hist.save();
-            last_save = Instant::now();
-            if hist.loaded.elapsed() >= SAVE_EVERY {
-                let (_, others, devices) = history::load(&hist.dir);
-                hist.others = others;
-                hist.devices = devices;
-                hist.loaded = Instant::now();
-            }
-            if save_now {
-                state.lock().unwrap().saved = true;
-            }
-        }
-        let mut all = hist.merged.clone();
-        add_days(&mut all, &hist.others);
-
-        // limits
-        let claude = state.lock().unwrap().claude_limits.clone();
-        let codex = sc.codex_limits.clone();
-        let codex_windows: Vec<LimitWindow> = codex.windows.iter().filter(|w| w.resets_at.map_or(true, |r| r > now)).cloned().collect();
-        let limit_sets: [(Vec<LimitWindow>, String, Option<String>); N] = [
-            (claude.windows.clone(), capitalize(&claude.plan), claude.error.clone()),
-            (codex_windows, capitalize(&codex.plan), None),
-            (vec![], String::new(), None),
-            (vec![], String::new(), None),
-        ];
-        if settings.limit_alert {
-            for (i, (windows, _, _)) in limit_sets.iter().enumerate() {
-                for w in windows.iter().filter(|_| enabled[i]) {
-                    let key = format!("{i}|{}|{}", w.label, w.resets_at.unwrap_or(0) / 3_600_000);
-                    if w.used >= settings.limit_at && limit_alerted.insert(key) {
-                        notify(format!("{} ⚠ Limit", NAMES[i]), format!("{} at {:.0}%", tag(w), w.used));
+        let mut agy_finished = false;
+        if logs_changed || first {
+            for t in sc.all_turns() {
+                let before = was_working.insert(t.key.clone(), t.working).unwrap_or(false);
+                if !first && before && !t.working {
+                    if t.provider == ANTIGRAVITY {
+                        agy_finished = true;
+                    }
+                    if settings.finish_alert && enabled[t.provider as usize] && t.turn_end - t.turn_start >= settings.finish_min_s * 1000 {
+                        let secs = (t.turn_end - t.turn_start) / 1000;
+                        notify(format!("{} ✓ done", NAMES[t.provider as usize]), format!("{} · after {}:{:02}", t.project, secs / 60, secs % 60));
                     }
                 }
             }
+            if agy_finished {
+                state.lock().unwrap().agy_limits_due = true;
+            }
+            if was_working.len() > 2 * sc.turns.len() + 64 {
+                let keys: HashSet<&String> = sc.all_turns().map(|t| &t.key).collect();
+                was_working.retain(|k, _| keys.contains(k));
+            }
         }
+        if logs_changed || first {
+            hist.merged = history::merge(&hist.own, &sc.days());
+            hist_dirty = true;
+        }
+
+        // periodic save and reload of other devices' history files
+        let mut others_reloaded = false;
+        let save_now = std::mem::take(&mut state.lock().unwrap().save_now);
+        let save_due = last_save.elapsed() >= SAVE_EVERY;
+        if save_now || (!hist.saved_once && hist.error.is_none()) || (save_due && hist_dirty) {
+            hist.save();
+            hist_dirty = false;
+            last_save = Instant::now();
+            if save_now {
+                state.lock().unwrap().saved = true;
+            }
+        } else if save_due {
+            last_save = Instant::now();
+        }
+        if save_now || hist.loaded.elapsed() >= SAVE_EVERY {
+            let (_, others, devices) = history::load(&hist.dir);
+            hist.others = others;
+            hist.devices = devices;
+            hist.loaded = Instant::now();
+            others_reloaded = true;
+        }
+
+        let today = Local::now().date_naive();
+        let stats_dirty = first || logs_changed || settings_dirty || others_reloaded || cached.as_ref().is_none_or(|c| c.day != today);
+        if stats_dirty {
+            let mut all = hist.merged.clone();
+            add_days(&mut all, &hist.others);
+            let week_ago = (today - chrono::Duration::days(6)).to_string();
+            let used_recently = std::array::from_fn(|i| {
+                all.range(week_ago.clone()..).any(|(_, d)| d.iter().any(|((p, _, _), a)| stats::pid(p) == i && a.tokens() > 0))
+            });
+            let today_cost: f64 = stats::day_cost(all.get(&today.to_string()), &enabled).iter().sum();
+            cached = Some(CachedStats {
+                day: today,
+                today_cost,
+                used_recently,
+                periods: [
+                    stats::period(&all, Some(today), &enabled, stats::hourly_trend(sc.hours_today(), &enabled)),
+                    stats::period(&all, Some(today - chrono::Duration::days(6)), &enabled, stats::daily_trend(&all, 7, &enabled)),
+                    stats::period(&all, Some(today - chrono::Duration::days(29)), &enabled, stats::daily_trend(&all, 30, &enabled)),
+                    stats::period(&all, None, &enabled, stats::monthly_trend(&all, &enabled)),
+                ],
+                activity: stats::activity(&all, &enabled),
+            });
+        }
+        let st = cached.as_ref().unwrap();
+        if settings.budget > 0.0 && st.today_cost >= settings.budget && budget_alerted != Some(today) {
+            budget_alerted = Some(today);
+            notify("Daily budget reached".into(), format!("API value today: ${:.2}", st.today_cost));
+        }
+
+        // limits
+        let (claude, agy) = {
+            let s = state.lock().unwrap();
+            (s.claude_limits.clone(), s.agy_limits.clone())
+        };
+        let codex = sc.codex_limits.clone();
+        let codex_windows: Vec<LimitWindow> = codex.windows.iter().filter(|w| w.resets_at.map_or(true, |r| r > now)).cloned().collect();
 
         // live turns
         let mut live: Vec<&Turn> =
             sc.all_turns().filter(|t| t.working && now - t.last_write < IDLE_TURN_MS && enabled[t.provider as usize]).collect();
         live.sort_by_key(|t| t.turn_start);
 
-        // smart choice: a provider shows when it has limits, worked in the last 7 days, or works now
-        let week_ago = (Local::now().date_naive() - chrono::Duration::days(6)).to_string();
-        let used_recently =
-            |i: usize| all.range(week_ago.clone()..).any(|(_, d)| d.iter().any(|((p, _, _), a)| stats::pid(p) == i && a.tokens() > 0));
-        let show: Vec<bool> = (0..N)
-            .map(|i| enabled[i] && (!limit_sets[i].0.is_empty() || used_recently(i) || live.iter().any(|t| t.provider as usize == i)))
-            .collect();
-
-        let today = Local::now().date_naive();
-        let today_cost: f64 = stats::day_cost(all.get(&today.to_string()), &enabled).iter().sum();
-        if settings.budget > 0.0 && today_cost >= settings.budget && budget_alerted != Some(today) {
-            budget_alerted = Some(today);
-            notify("Daily budget reached".into(), format!("API value today: ${today_cost:.2}"));
+        let snap_sig = (
+            live.iter().map(|t| (t.provider, t.turn_start, t.written)).collect::<Vec<_>>(),
+            (claude.observed, claude.error.clone(), agy.observed, agy.error.clone(), codex.observed, codex_windows.len()),
+            (hist.saved_at.clone(), hist.error.clone(), hist.devices.len()),
+            sc.found,
+        );
+        first = false;
+        if !stats_dirty && last_snap_sig.as_ref() == Some(&snap_sig) {
+            std::thread::sleep(POLL);
+            continue;
         }
+        last_snap_sig = Some(snap_sig);
+
+        let limit_sets: [(Vec<LimitWindow>, String, Option<String>); N] = [
+            (claude.windows.clone(), capitalize(&claude.plan), claude.error.clone()),
+            (codex_windows, capitalize(&codex.plan), None),
+            (vec![], String::new(), None),
+            (agy.windows.clone(), capitalize(&agy.plan), agy.error.clone()),
+        ];
+        if settings.limit_alert {
+            for (i, (windows, _, _)) in limit_sets.iter().enumerate() {
+                for w in windows.iter().filter(|_| enabled[i]) {
+                    let key = format!("{i}|{}|{}|{}", w.group.unwrap_or(""), w.label, w.resets_at.unwrap_or(0) / 3_600_000);
+                    if w.used >= settings.limit_at && limit_alerted.insert(key) {
+                        notify(format!("{} ⚠ Limit", NAMES[i]), format!("{} at {:.0}%", card_tag(w), w.used));
+                    }
+                }
+            }
+        }
+
+        // smart choice: a provider shows when it has limits, worked in the last 7 days, or works now
+        let show: Vec<bool> = (0..N)
+            .map(|i| enabled[i] && (!limit_sets[i].0.is_empty() || st.used_recently[i] || live.iter().any(|t| t.provider as usize == i)))
+            .collect();
 
         let pill_data = PillData {
             ready: true,
             live: live.iter().map(|t| (t.provider, t.turn_start, t.written, t.cost)).collect(),
-            limits: (0..N)
+            limits: settings
+                .provider_order
+                .iter()
+                .map(|&i| i as usize)
                 .filter(|&i| show[i] && !limit_sets[i].0.is_empty())
                 .map(|i| (i as u8, limit_sets[i].0.clone()))
                 .collect(),
-            today_cost,
+            today_cost: st.today_cost,
         };
 
         let snap = Snapshot {
@@ -326,7 +402,7 @@ fn scan_loop(state: State) {
                     found: sc.found[i],
                     enabled: enabled[i],
                     show: show[i],
-                    reports_limits: i != OPENCODE as usize && i != ANTIGRAVITY as usize,
+                    reports_limits: i != OPENCODE as usize,
                     plan: plan.clone(),
                     error: error.clone(),
                     limits: windows.clone(),
@@ -340,16 +416,13 @@ fn scan_loop(state: State) {
                 written: t.written,
                 cost: t.cost,
             }).collect(),
-            periods: [
-                stats::period(&all, Some(today), &enabled, stats::hourly_trend(sc.hours_today(), &enabled)),
-                stats::period(&all, Some(today - chrono::Duration::days(6)), &enabled, stats::daily_trend(&all, 7, &enabled)),
-                stats::period(&all, Some(today - chrono::Duration::days(29)), &enabled, stats::daily_trend(&all, 30, &enabled)),
-                stats::period(&all, None, &enabled, stats::monthly_trend(&all, &enabled)),
-            ],
-            activity: stats::activity(&all, &enabled),
+            periods: st.periods.clone(),
+            activity: st.activity.clone(),
             history: stats::HistInfo { saved_at: hist.saved_at.clone(), error: hist.error.clone(), devices: hist.devices.clone(), device: history::device() },
             claude_observed: claude.observed,
             claude_error: claude.error.clone(),
+            agy_observed: agy.observed,
+            agy_error: agy.error.clone(),
             prices_updated: sc.prices().updated.clone(),
             prices_missing: sc.prices().is_empty(),
         };
@@ -362,33 +435,41 @@ fn scan_loop(state: State) {
     }
 }
 
-fn limits_loop(state: State) {
+fn poll_limits_loop(
+    state: State,
+    provider: u8,
+    open_every: Duration,
+    idle_every: Duration,
+    take_due: fn(&mut Shared) -> bool,
+    target: fn(&mut Shared) -> &mut limits::PlanLimits,
+    fetch: fn() -> Result<limits::PlanLimits, String>,
+) {
     let mut last: Option<Instant> = None;
     let mut failures = 0u32;
     loop {
         let (open, due, enabled) = {
             let mut s = state.lock().unwrap();
-            let d = std::mem::take(&mut s.limits_due);
-            (s.panel_open, d, s.settings.providers[CLAUDE as usize])
+            let d = take_due(&mut s);
+            (s.panel_open, d, s.settings.providers[provider as usize])
         };
         let every = if failures > 0 {
             Duration::from_secs(300 * (1u64 << failures.min(3)))
         } else if open {
-            Duration::from_secs(60)
+            open_every
         } else {
-            Duration::from_secs(300)
+            idle_every
         };
         let stale = last.map_or(true, |t| t.elapsed() >= every);
         if enabled && (stale || (due && last.map_or(true, |t| t.elapsed() > Duration::from_secs(60)))) {
             last = Some(Instant::now());
-            match limits::fetch() {
+            match fetch() {
                 Ok(l) => {
                     failures = 0;
-                    state.lock().unwrap().claude_limits = l;
+                    *target(&mut state.lock().unwrap()) = l;
                 }
                 Err(e) => {
                     failures += 1;
-                    state.lock().unwrap().claude_limits.error = Some(e);
+                    target(&mut state.lock().unwrap()).error = Some(e);
                 }
             }
         }
@@ -470,7 +551,8 @@ impl App {
         {
             let mut s = self.state.lock().unwrap();
             s.panel_open = true;
-            s.limits_due = true;
+            s.claude_limits_due = true;
+            s.agy_limits_due = true;
         }
         self.panel_shown = false;
         self.panel = Some((win, panel::PanelView::default()));
@@ -728,6 +810,17 @@ fn quit(state: &State) {
 }
 
 fn main() {
+    let _instance = unsafe {
+        let h = windows::Win32::System::Threading::CreateMutexW(
+            None,
+            false,
+            windows::core::w!("Local\\ch.mongimotz.agent-pill"),
+        );
+        if windows::Win32::Foundation::GetLastError() == windows::Win32::Foundation::ERROR_ALREADY_EXISTS {
+            return;
+        }
+        h
+    };
     unsafe {
         let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
@@ -736,7 +829,29 @@ fn main() {
     let s1 = state.clone();
     std::thread::spawn(move || scan_loop(s1));
     let s2 = state.clone();
-    std::thread::spawn(move || limits_loop(s2));
+    std::thread::spawn(move || {
+        poll_limits_loop(
+            s2,
+            CLAUDE,
+            Duration::from_secs(60),
+            Duration::from_secs(300),
+            |s| std::mem::take(&mut s.claude_limits_due),
+            |s| &mut s.claude_limits,
+            limits::fetch_claude,
+        )
+    });
+    let s3 = state.clone();
+    std::thread::spawn(move || {
+        poll_limits_loop(
+            s3,
+            ANTIGRAVITY,
+            Duration::from_secs(120),
+            Duration::from_secs(600),
+            |s| std::mem::take(&mut s.agy_limits_due),
+            |s| &mut s.agy_limits,
+            limits::fetch_agy,
+        )
+    });
 
     host::register(Some(window_proc));
     APP.with(|a| *a.borrow_mut() = Some(App { state: state.clone(), panel: None, settings: None, panel_closed_at: None, panel_shown: false }));

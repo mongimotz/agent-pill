@@ -87,6 +87,8 @@ pub struct Snapshot {
     pub history: HistInfo,
     pub claude_observed: i64,
     pub claude_error: Option<String>,
+    pub agy_observed: i64,
+    pub agy_error: Option<String>,
     pub prices_updated: String,
     pub prices_missing: bool,
 }

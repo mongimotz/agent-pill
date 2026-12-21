@@ -4,7 +4,6 @@
 
 use crate::host::{bold, reg, sb};
 use crate::look::*;
-use crate::usage::N;
 use crate::settings::Settings;
 use crate::stats::{Snapshot, PERIODS};
 use chrono::Datelike;
@@ -99,7 +98,7 @@ impl PanelView {
         for card in c.s.cards.iter().filter(|k| k.on) {
             match card.id.as_str() {
                 "limits" => {
-                    for i in 0..N as u8 {
+                    for &i in &c.s.provider_order {
                         let p = &c.snap.providers[i as usize];
                         if p.show && p.reports_limits {
                             out.push(Tile::Limit(i));
@@ -347,7 +346,7 @@ impl PanelView {
                 for (k, w) in pr.limits.iter().enumerate() {
                     let row_r = Rect::from_min_max(Pos2::new(x0, y), Pos2::new(x1, y + 29.0));
                     let ly = y + 8.0;
-                    let lr = text(p, Pos2::new(x0, ly), Align2::LEFT_CENTER, tag(w), reg(12.5), TEXT);
+                    let lr = text(p, Pos2::new(x0, ly), Align2::LEFT_CENTER, card_tag(w), reg(12.5), TEXT);
                     let remain = w.resets_at.map(|r| r - c.now);
                     if let Some(rem) = remain {
                         let ir = icon_rect(lr.max.x + 6.0, ly + 0.5, 10.0);
@@ -385,7 +384,7 @@ impl PanelView {
                 let sum: f64 = per.by.iter().sum();
                 let w = x1 - x0;
                 if sum > 0.0 {
-                    let parts: Vec<usize> = (0..N).filter(|&k| per.by[k] > 0.0).collect();
+                    let parts: Vec<usize> = c.s.provider_order.iter().map(|&k| k as usize).filter(|&k| per.by[k] > 0.0).collect();
                     let gaps = 3.0 * parts.len().saturating_sub(1) as f32;
                     let mut sx = x0;
                     for k in parts {
@@ -418,7 +417,7 @@ impl PanelView {
                         y += 37.0 + 9.0;
                     }
                 } else {
-                    let shown: Vec<usize> = (0..N).filter(|&k| c.snap.providers[k].show).collect();
+                    let shown: Vec<usize> = c.s.provider_order.iter().map(|&k| k as usize).filter(|&k| c.snap.providers[k].show).collect();
                     if shown.is_empty() {
                         text(p, Pos2::new(x0, y), Align2::LEFT_TOP, "No session running.", reg(12.5), DIM);
                     }
@@ -445,7 +444,7 @@ impl PanelView {
                     let bx = area.min.x + k as f32 * (bw + gap);
                     p.rect_filled(Rect::from_min_size(Pos2::new(bx, area.max.y - 2.0), Vec2::new(bw, 2.0)), 1.0, TRACK);
                     let mut by = area.max.y;
-                    let segs: Vec<usize> = (0..N).filter(|&j| h[j] > 0.0).collect();
+                    let segs: Vec<usize> = c.s.provider_order.iter().map(|&j| j as usize).filter(|&j| h[j] > 0.0).collect();
                     for (si, j) in segs.iter().enumerate() {
                         let sh = (h[*j] / max) as f32 * area.height();
                         let mut col = PROVIDER[*j];

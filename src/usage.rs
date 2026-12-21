@@ -67,6 +67,7 @@ pub struct Turn {
 #[derive(Clone, Debug, Default)]
 pub struct LimitWindow {
     pub label: &'static str,
+    pub group: Option<&'static str>,
     pub used: f64,
     pub resets_at: Option<i64>, // ms
     pub minutes: f64,
@@ -227,18 +228,19 @@ fn jsonl_files(root: &Path) -> Vec<(PathBuf, u64)> {
     out
 }
 
-fn read_new(tails: &mut HashMap<PathBuf, u64>, path: &Path, len: u64, mut f: impl FnMut(Value)) {
+fn read_new(tails: &mut HashMap<PathBuf, u64>, path: &Path, len: u64, mut f: impl FnMut(Value)) -> bool {
     let offset = tails.entry(path.to_path_buf()).or_insert(0);
     if len < *offset {
         *offset = 0;
     }
     if len == *offset {
-        return;
+        return false;
     }
-    let Ok(mut file) = File::open(path) else { return };
+    let Ok(mut file) = File::open(path) else { return false };
     if file.seek(SeekFrom::Start(*offset)).is_err() {
-        return;
+        return false;
     }
+    let mut read_any = false;
     let mut buf: Vec<u8> = Vec::new();
     let mut block = vec![0u8; 256 * 1024];
     loop {
@@ -246,6 +248,7 @@ fn read_new(tails: &mut HashMap<PathBuf, u64>, path: &Path, len: u64, mut f: imp
             Ok(0) | Err(_) => break,
             Ok(n) => n,
         };
+        read_any = true;
         buf.extend_from_slice(&block[..n]);
         let Some(end) = buf.iter().rposition(|&b| b == b'\n') else { continue };
         for line in buf[..end].split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
@@ -256,6 +259,7 @@ fn read_new(tails: &mut HashMap<PathBuf, u64>, path: &Path, len: u64, mut f: imp
         *offset += end as u64 + 1;
         buf.drain(..=end);
     }
+    read_any
 }
 
 impl Scanner {
@@ -285,18 +289,22 @@ impl Scanner {
         &self.prices
     }
 
-    pub fn poll(&mut self) {
-        self.poll_claude();
-        self.poll_codex();
-        if let Err(e) = self.poll_opencode() {
-            eprintln!("opencode: {e}");
+    /// Polls all providers. Returns true if any log data or availability changed.
+    pub fn poll(&mut self) -> bool {
+        let mut changed = false;
+        changed |= self.poll_claude();
+        changed |= self.poll_codex();
+        match self.poll_opencode() {
+            Ok(c) => changed |= c,
+            Err(e) => eprintln!("opencode: {e}"),
         }
-        self.poll_agy();
+        changed |= self.poll_agy();
         // forget finished sessions after a day
         let old = now_ms() - 86_400_000;
         self.turns.retain(|_, t| t.working || t.last_write > old);
         let keep = Local::now().date_naive().pred_opt().map(|d| d.to_string()).unwrap_or_default();
         self.totals.hours.retain(|d, _| *d >= keep);
+        changed
     }
 
     /// Daily totals from all logs.
@@ -380,9 +388,11 @@ impl Scanner {
     }
 
     // ---------------- Claude Code ----------------
-    fn poll_claude(&mut self) {
+    fn poll_claude(&mut self) -> bool {
         let root = self.home.join(".claude").join("projects");
-        self.found[CLAUDE as usize] = root.exists();
+        let found = root.exists();
+        let mut changed = self.found[CLAUDE as usize] != found;
+        self.found[CLAUDE as usize] = found;
         for (path, len) in jsonl_files(&root) {
             // top level: projects/<project>/<session>.jsonl ; deeper = subagents of that session
             let top = path.parent().and_then(|p| p.parent()) == Some(root.as_path());
@@ -399,9 +409,10 @@ impl Scanner {
             };
             let key = format!("claude:{}", session_file.display());
             let mut tails = std::mem::take(&mut self.tails);
-            read_new(&mut tails, &path, len, |rec| self.claude_record(&rec, top, &key));
+            changed |= read_new(&mut tails, &path, len, |rec| self.claude_record(&rec, top, &key));
             self.tails = tails;
         }
+        changed
     }
 
     fn claude_record(&mut self, rec: &Value, top: bool, key: &str) {
@@ -500,15 +511,18 @@ impl Scanner {
     }
 
     // ---------------- Codex ----------------
-    fn poll_codex(&mut self) {
+    fn poll_codex(&mut self) -> bool {
         let root = self.home.join(".codex").join("sessions");
-        self.found[CODEX as usize] = self.home.join(".codex").exists();
+        let found = self.home.join(".codex").exists();
+        let mut changed = self.found[CODEX as usize] != found;
+        self.found[CODEX as usize] = found;
         for (path, len) in jsonl_files(&root) {
             let key = format!("codex:{}", path.display());
             let mut tails = std::mem::take(&mut self.tails);
-            read_new(&mut tails, &path, len, |rec| self.codex_record(&rec, &path, &key));
+            changed |= read_new(&mut tails, &path, len, |rec| self.codex_record(&rec, &path, &key));
             self.tails = tails;
         }
+        changed
     }
 
     fn codex_record(&mut self, rec: &Value, path: &Path, key: &str) {
@@ -590,7 +604,13 @@ impl Scanner {
                     .as_i64()
                     .map(|s| s * 1000)
                     .or_else(|| w["resets_in_seconds"].as_i64().map(|s| ts + s * 1000));
-                windows.push(LimitWindow { label, used, resets_at: resets, minutes: w["window_minutes"].as_f64().unwrap_or(minutes) });
+                windows.push(LimitWindow {
+                    label,
+                    group: None,
+                    used,
+                    resets_at: resets,
+                    minutes: w["window_minutes"].as_f64().unwrap_or(minutes),
+                });
             }
         }
         if !windows.is_empty() {
@@ -604,12 +624,14 @@ impl Scanner {
 
     // ---------------- OpenCode ----------------
     /// Rebuilt from the database whenever it changes (it is small).
-    fn poll_opencode(&mut self) -> rusqlite::Result<()> {
+    fn poll_opencode(&mut self) -> rusqlite::Result<bool> {
         let dir = self.home.join(".local/share/opencode");
         let db = dir.join("opencode.db");
-        self.found[OPENCODE as usize] = db.exists();
-        if !db.exists() {
-            return Ok(());
+        let found = db.exists();
+        let found_changed = self.found[OPENCODE as usize] != found;
+        self.found[OPENCODE as usize] = found;
+        if !found {
+            return Ok(found_changed);
         }
         // the WAL file changes on every write
         let stamp = std::fs::metadata(dir.join("opencode.db-wal"))
@@ -617,7 +639,7 @@ impl Scanner {
             .and_then(|m| m.modified())
             .ok();
         if stamp.is_some() && stamp == self.opencode_stamp && !self.opencode_turns.iter().any(|t| t.working) {
-            return Ok(());
+            return Ok(found_changed);
         }
         self.opencode_stamp = stamp;
         let con = rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -688,14 +710,16 @@ impl Scanner {
         }
         self.opencode = totals;
         self.opencode_turns = turns;
-        Ok(())
+        Ok(true)
     }
 
     /// Antigravity CLI: re-reads a conversation file when it changed.
-    fn poll_agy(&mut self) {
+    fn poll_agy(&mut self) -> bool {
         let root = self.home.join(".gemini").join("antigravity-cli");
-        self.found[ANTIGRAVITY as usize] = root.exists();
-        let Ok(entries) = std::fs::read_dir(root.join("conversations")) else { return };
+        let found = root.exists();
+        let found_changed = self.found[ANTIGRAVITY as usize] != found;
+        self.found[ANTIGRAVITY as usize] = found;
+        let Ok(entries) = std::fs::read_dir(root.join("conversations")) else { return found_changed };
         let stamp = |p: &Path| {
             let m = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
             let wal = PathBuf::from(format!("{}-wal", p.display()));
@@ -724,25 +748,26 @@ impl Scanner {
         let before = self.agy_convs.len();
         self.agy_convs.retain(|p, _| present.contains(p));
         changed |= self.agy_convs.len() != before;
+        if !changed {
+            return found_changed;
+        }
 
         let now = now_ms();
         let convs = std::mem::take(&mut self.agy_convs);
-        if changed {
-            let mut totals = Totals::default();
-            let mut seen = HashSet::new();
-            for (_, conv) in convs.values() {
-                for g in &conv.gens {
-                    if !g.id.is_empty() && !seen.insert(g.id.as_str()) {
-                        continue; // the same response in a copied conversation
-                    }
-                    let Some((day, hour)) = day_hour(g.ts) else { continue };
-                    let cost = price(&mut self.prices, &g.model, &g.tok);
-                    let key = ("antigravity".to_string(), pretty_model(&g.model), conv.project.clone());
-                    totals.add(ANTIGRAVITY, &day, hour, &key, &g.tok, cost, 1);
+        let mut totals = Totals::default();
+        let mut seen = HashSet::new();
+        for (_, conv) in convs.values() {
+            for g in &conv.gens {
+                if !g.id.is_empty() && !seen.insert(g.id.as_str()) {
+                    continue; // the same response in a copied conversation
                 }
+                let Some((day, hour)) = day_hour(g.ts) else { continue };
+                let cost = price(&mut self.prices, &g.model, &g.tok);
+                let key = ("antigravity".to_string(), pretty_model(&g.model), conv.project.clone());
+                totals.add(ANTIGRAVITY, &day, hour, &key, &g.tok, cost, 1);
             }
-            self.agy = totals;
         }
+        self.agy = totals;
         let mut turns = vec![];
         for (path, (_, conv)) in &convs {
             if now - conv.last_ts >= IDLE_TURN_MS || conv.user_ts == 0 {
@@ -768,5 +793,6 @@ impl Scanner {
         }
         self.agy_convs = convs;
         self.agy_turns = turns;
+        true
     }
 }

@@ -2,7 +2,6 @@
 
 use crate::host::{bold, reg, sb};
 use crate::look::*;
-use crate::usage::N;
 use crate::settings::{Card, Settings};
 use crate::stats::{Snapshot, PERIODS};
 use egui::{Align, Align2, Color32, CursorIcon, Layout, Margin, Pos2, Rect, Sense, Stroke, Ui, UiBuilder, Vec2};
@@ -17,7 +16,7 @@ pub enum Action {
 pub struct SettingsView {
     pub s: Settings,
     dir: String,
-    drag: Option<String>,
+    drag: Option<(String, Option<u8>)>,
 }
 
 const GROUP: Color32 = Color32::from_rgb(0x25, 0x25, 0x27);
@@ -231,17 +230,17 @@ impl SettingsView {
         let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 46.0), Sense::hover());
         let p = ui.painter().clone();
         let ai = Rect::from_min_size(r.min, Vec2::splat(46.0));
-        p.rect_filled(ai, 12.0, Color32::from_rgb(0xd5, 0x70, 0x4e));
-        logo(&p, 0, Rect::from_center_size(ai.center(), Vec2::splat(24.0)), Some(Color32::WHITE));
+        app_icon(&p, ai);
         p.text(Pos2::new(ai.max.x + 14.0, r.min.y + 13.0), Align2::LEFT_CENTER, "AI Agents", bold(17.0), TEXT);
-        p.text(Pos2::new(ai.max.x + 14.0, r.min.y + 33.0), Align2::LEFT_CENTER, "Usage, limits and costs of Claude Code, Codex, OpenCode and Antigravity.", reg(12.5), DIM);
+        p.text(Pos2::new(ai.max.x + 14.0, r.min.y + 33.0), Align2::LEFT_CENTER, "Usage, limits and costs of Claude Code, Antigravity, Codex and OpenCode.", reg(12.5), DIM);
         ui.add_space(18.0);
 
         egui::Frame::new().fill(GROUP).corner_radius(14).inner_margin(Margin { left: 16, right: 16, top: 14, bottom: 14 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(egui::RichText::new("Reads the usage that Claude Code, Codex, OpenCode and the Antigravity CLI record on this PC, and the plan limits through Claude Code. Prompts, replies and files are never stored, and your usage does not leave the PC.").font(reg(12.5)).color(Color32::from_rgb(0xb8, 0xb8, 0xbd)));
+            ui.label(egui::RichText::new("Reads the usage that Claude Code, Antigravity CLI, Codex and OpenCode record on this PC, and the plan limits through Claude Code and the Antigravity CLI. Prompts, replies and files are never stored, and your usage does not leave the PC.").font(reg(12.5)).color(Color32::from_rgb(0xb8, 0xb8, 0xbd)));
             ui.add_space(6.0);
-            for i in 0..N {
+            for i in self.s.provider_order {
+                let i = i as usize;
                 let pr = &snap.providers[i];
                 let found = if !snap.ready { "…".to_string() } else if pr.found { "Found on this PC".into() } else { "Not found on this PC".into() };
                 let extra = if snap.ready && pr.enabled && !pr.show { " · hidden: no limits and not used this week" } else { "" };
@@ -391,23 +390,32 @@ impl SettingsView {
             hint(ui, &status, false);
             hr(ui);
 
-            h2(ui, "Claude plan limits");
-            let (mark, t, col) = if !snap.ready {
-                ("", "…".to_string(), TEXT)
-            } else if let Some(e) = &snap.claude_error {
-                ("⚠", e.clone(), WARN)
-            } else if snap.claude_observed > 0 {
-                ("✓", format!("Read through Claude Code, {}", ago(snap.claude_observed)), BLUE)
-            } else {
-                ("", "Reading…".into(), TEXT)
-            };
-            ui.horizontal_wrapped(|ui| {
-                if !mark.is_empty() {
-                    ui.label(egui::RichText::new(mark).font(reg(13.0)).color(col));
-                }
-                ui.label(egui::RichText::new(t).font(reg(13.0)));
-            });
-            hint(ui, "Claude Code checks the limits of your account with its own sign-in, including usage on other devices. No prompt is sent.", false);
+            h2(ui, "Plan limits");
+            for (name, via, enabled, observed, err) in [
+                ("Claude", "Claude Code", self.s.providers[crate::usage::CLAUDE as usize], snap.claude_observed, &snap.claude_error),
+                ("Antigravity", "Antigravity CLI", self.s.providers[crate::usage::ANTIGRAVITY as usize], snap.agy_observed, &snap.agy_error),
+            ] {
+                let (mark, t, col) = if !enabled {
+                    ("", "Off".to_string(), DIM)
+                } else if !snap.ready {
+                    ("", "…".to_string(), TEXT)
+                } else if let Some(e) = err {
+                    ("⚠", e.clone(), WARN)
+                } else if observed > 0 {
+                    ("✓", format!("Read through {via}, {}", ago(observed)), BLUE)
+                } else {
+                    ("", "Reading…".into(), TEXT)
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(format!("{name}:")).font(sb(13.0)).color(TEXT));
+                    if !mark.is_empty() {
+                        ui.label(egui::RichText::new(mark).font(reg(13.0)).color(col));
+                    }
+                    ui.label(egui::RichText::new(t).font(reg(13.0)).color(if enabled { TEXT } else { DIM }));
+                });
+                ui.add_space(4.0);
+            }
+            hint(ui, "Claude Code and the Antigravity CLI check the limits of your accounts with their own sign-ins, including usage on other devices. No prompt is sent.", false);
         });
         ch
     }
@@ -424,7 +432,12 @@ impl SettingsView {
         let mut list: Vec<T> = vec![];
         for c in self.s.cards.iter().filter(|c| c.on) {
             if c.id == "limits" {
-                let shown: Vec<u8> = (0..N as u8).filter(|&i| snap.providers[i as usize].show && snap.providers[i as usize].reports_limits).collect();
+                let shown: Vec<u8> = self
+                    .s
+                    .provider_order
+                    .into_iter()
+                    .filter(|&i| snap.providers[i as usize].show && snap.providers[i as usize].reports_limits)
+                    .collect();
                 if shown.is_empty() {
                     list.push(T { id: c.id.clone(), half: true, provider: None });
                 }
@@ -475,16 +488,16 @@ impl SettingsView {
 
         let pointer = ui.ctx().input(|i| i.pointer.hover_pos());
         let released = ui.ctx().input(|i| i.pointer.any_released());
-        let mut target: Option<(String, bool)> = None;
+        let mut target: Option<(String, Option<u8>, bool)> = None;
         for (k, r, wide) in &rects {
             let t = &list[*k];
             let resp = ui.interact(*r, egui::Id::NULL.with("ai").with(("tile", *k)), Sense::click_and_drag());
             let xr = Rect::from_center_size(Pos2::new(r.max.x - 14.0 - 10.0, r.center().y), Vec2::splat(20.0));
             let on_x = pointer.is_some_and(|q| xr.contains(q));
             if resp.drag_started() && !on_x {
-                self.drag = Some(t.id.clone());
+                self.drag = Some((t.id.clone(), t.provider));
             }
-            let dragging_me = self.drag.as_deref() == Some(t.id.as_str());
+            let dragging_me = self.drag.as_ref().is_some_and(|(di, dp)| di == &t.id && *dp == t.provider);
             let alpha = if dragging_me { 0.25 } else { 1.0 };
             draw_tile(&p, *r, t.id.as_str(), t.provider, alpha, on_x);
             if resp.hovered() && self.drag.is_none() {
@@ -499,8 +512,8 @@ impl SettingsView {
                 changed = true;
             }
             // drop target
-            if let (Some(d), Some(q)) = (&self.drag, pointer) {
-                if r.contains(q) && *d != t.id {
+            if let (Some((di, dp)), Some(q)) = (&self.drag, pointer) {
+                if r.contains(q) && (di != &t.id || *dp != t.provider) {
                     let after = if *wide { q.y > r.center().y } else { q.x > r.center().x };
                     let bar = match (wide, after) {
                         (true, false) => Rect::from_min_size(r.min, Vec2::new(r.width(), 3.0)),
@@ -509,27 +522,36 @@ impl SettingsView {
                         (false, true) => Rect::from_min_size(Pos2::new(r.max.x - 3.0, r.min.y), Vec2::new(3.0, r.height())),
                     };
                     p.rect_filled(bar, 1.5, BLUE);
-                    target = Some((t.id.clone(), after));
+                    target = Some((t.id.clone(), t.provider, after));
                 }
             }
         }
-        if let Some(d) = self.drag.clone() {
+        if let Some((di, dp)) = self.drag.clone() {
             ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
-            if let (Some(q), Some((_, r, _))) = (pointer, rects.iter().find(|(k, _, _)| list[*k].id == d)) {
+            if let (Some(q), Some((_, r, _))) = (pointer, rects.iter().find(|(k, _, _)| list[*k].id == di && list[*k].provider == dp)) {
                 let lp = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::NULL.with("ai").with("ghost")));
                 let g = Rect::from_min_size(Pos2::new(q.x - 30.0, q.y - 20.0), r.size());
                 lp.rect_filled(g.translate(Vec2::new(0.0, 6.0)).expand(4.0), 18.0, Color32::from_black_alpha(90));
-                let prov = list.iter().find(|t| t.id == d).and_then(|t| t.provider);
-                draw_tile(&lp, g, &d, prov, 0.9, false);
+                draw_tile(&lp, g, &di, dp, 0.9, false);
             }
             if released {
-                if let Some((tid, after)) = target {
-                    let mut cards: Vec<Card> = self.s.cards.iter().filter(|c| c.id != d).cloned().collect();
-                    if let Some(moved) = self.s.cards.iter().find(|c| c.id == d).cloned() {
-                        let at = cards.iter().position(|c| c.id == tid).map(|x| x + after as usize).unwrap_or(cards.len());
-                        cards.insert(at, moved);
-                        self.s.cards = cards;
-                        changed = true;
+                if let Some((tid, tp, after)) = target {
+                    if di == "limits" && tid == "limits" {
+                        if let (Some(src), Some(dst)) = (dp, tp) {
+                            let mut order: Vec<u8> = self.s.provider_order.into_iter().filter(|&p| p != src).collect();
+                            let at = order.iter().position(|&p| p == dst).map(|x| x + after as usize).unwrap_or(order.len());
+                            order.insert(at, src);
+                            self.s.provider_order.copy_from_slice(&order);
+                            changed = true;
+                        }
+                    } else if di != tid {
+                        let mut cards: Vec<Card> = self.s.cards.iter().filter(|c| c.id != di).cloned().collect();
+                        if let Some(moved) = self.s.cards.iter().find(|c| c.id == di).cloned() {
+                            let at = cards.iter().position(|c| c.id == tid).map(|x| x + after as usize).unwrap_or(cards.len());
+                            cards.insert(at, moved);
+                            self.s.cards = cards;
+                            changed = true;
+                        }
                     }
                 }
                 self.drag = None;

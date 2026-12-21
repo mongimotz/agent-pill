@@ -84,14 +84,21 @@ pub fn projected(w: &LimitWindow, now: i64) -> f64 {
     }
 }
 
+fn most_used<'a>(it: impl Iterator<Item = &'a LimitWindow>) -> Option<&'a LimitWindow> {
+    it.fold(None, |best, w| match best {
+        Some(b) if b.used >= w.used => Some(b),
+        _ => Some(w),
+    })
+}
+
 /// The window to show: automatic (the one that gets tight, else the 5-hour one), most used, session or week.
 pub fn focused<'a>(ws: &'a [LimitWindow], focus: &str, limit_at: f64, now: i64) -> Option<&'a LimitWindow> {
-    let session = ws.iter().find(|w| w.label == "Session");
-    let week = ws.iter().find(|w| w.label == "Week");
+    let session = most_used(ws.iter().filter(|w| w.label == "Session"));
+    let week = most_used(ws.iter().filter(|w| w.label == "Week"));
     match focus {
         "session" => session.or(ws.first()),
         "week" => week.or(ws.first()),
-        "most" => ws.iter().max_by(|a, b| a.used.total_cmp(&b.used)),
+        "most" => most_used(ws.iter()),
         _ => ws
             .iter()
             .filter(|w| projected(w, now) >= 90.0 || w.used >= limit_at)
@@ -106,18 +113,33 @@ pub fn shown_pct(w: &LimitWindow, s: &Settings) -> f64 {
     if s.limits_as == "left" { 100.0 - used } else { used }
 }
 
-pub fn tag(w: &LimitWindow) -> &'static str {
-    if w.label == "Week" { "week" } else { "5h" }
+/// Compact label for the pill.
+pub fn tag(w: &LimitWindow) -> String {
+    let base = if w.label == "Week" { "week" } else { "5h" };
+    match w.group {
+        Some("Claude") => format!("Claude {base}"),
+        _ => base.to_string(),
+    }
+}
+
+/// Label for the Limits card and notifications (includes group when present).
+pub fn card_tag(w: &LimitWindow) -> String {
+    let base = if w.label == "Week" { "week" } else { "5h" };
+    match w.group {
+        Some(g) => format!("{g} {base}"),
+        None => base.to_string(),
+    }
 }
 
 pub fn limit_tip(w: &LimitWindow, now: i64) -> String {
     let left = w.resets_at.map(|r| format!(" · resets in {}", until(r - now))).unwrap_or_default();
-    format!(
-        "{}: {:.0}% used{left} · projected at reset {:.0}%",
-        if w.label == "Week" { "Weekly limit" } else { "5-hour limit" },
-        w.used,
-        projected(w, now)
-    )
+    let name = match (w.group, w.label == "Week") {
+        (Some(g), true) => format!("{g} weekly limit"),
+        (Some(g), false) => format!("{g} 5-hour limit"),
+        (None, true) => "Weekly limit".into(),
+        (None, false) => "5-hour limit".into(),
+    };
+    format!("{name}: {:.0}% used{left} · projected at reset {:.0}%", w.used, projected(w, now))
 }
 
 // ---------------------------------------------------------------- drawing
@@ -153,6 +175,87 @@ fn rrect(p: &Painter, b: &Box24, x: f32, y: f32, w: f32, h: f32, r: f32, fill: O
 
 fn circle(p: &Painter, b: &Box24, x: f32, y: f32, r: f32, w: f32, c: Color32) {
     p.add(CircleShape::stroke(b.p(x, y), b.s(r), Stroke::new(b.s(w), c)));
+}
+
+/// Cached app icon textures by pixel size.
+#[derive(Clone, Default)]
+struct AppIconTextures(std::collections::HashMap<u32, egui::TextureHandle>);
+
+#[cfg(windows)]
+fn load_app_icon(px: u32) -> Option<egui::ColorImage> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Graphics::Gdi::*;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        let hinst = GetModuleHandleW(None).ok()?;
+        let raw = LoadImageW(Some(hinst.into()), PCWSTR(1 as *const u16), IMAGE_ICON, px as i32, px as i32, LR_DEFAULTCOLOR).ok()?;
+        let hicon = HICON(raw.0);
+        let mut info = ICONINFO::default();
+        let ok = GetIconInfo(hicon, &mut info).is_ok();
+        let _ = DestroyIcon(hicon);
+        if !ok {
+            return None;
+        }
+        let mut bmp = BITMAP::default();
+        let got = GetObjectW(info.hbmColor.into(), std::mem::size_of::<BITMAP>() as i32, Some(&mut bmp as *mut _ as *mut _));
+        let (w, h) = (bmp.bmWidth as usize, bmp.bmHeight as usize);
+        let mut out = None;
+        if got > 0 && w > 0 && h > 0 {
+            let mut buf = vec![0u8; w * h * 4];
+            let mut bi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w as i32,
+                    biHeight: -(h as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let dc = GetDC(None);
+            let lines = GetDIBits(dc, info.hbmColor, 0, h as u32, Some(buf.as_mut_ptr() as *mut _), &mut bi, DIB_RGB_COLORS);
+            ReleaseDC(None, dc);
+            if lines > 0 {
+                for px_bgra in buf.chunks_exact_mut(4) {
+                    px_bgra.swap(0, 2);
+                }
+                out = Some(egui::ColorImage::from_rgba_unmultiplied([w, h], &buf));
+            }
+        }
+        if !info.hbmColor.is_invalid() {
+            let _ = DeleteObject(info.hbmColor.into());
+        }
+        if !info.hbmMask.is_invalid() {
+            let _ = DeleteObject(info.hbmMask.into());
+        }
+        out
+    }
+}
+
+/// Draws the embedded app icon (`icons/icon.ico`, resource 1) into `r`.
+pub fn app_icon(p: &Painter, r: Rect) {
+    let ctx = p.ctx();
+    let ppp = ctx.pixels_per_point();
+    let px = (r.width() * ppp).round().max(1.0) as u32;
+    let id = egui::Id::NULL.with("app-icon-textures");
+    let tex = match ctx.data(|d| d.get_temp::<AppIconTextures>(id).and_then(|t| t.0.get(&px).cloned())) {
+        Some(t) => t,
+        None => {
+            #[cfg(windows)]
+            let Some(img) = load_app_icon(px) else { return };
+            #[cfg(not(windows))]
+            return;
+            let t = ctx.load_texture(format!("app-icon-{px}"), img, egui::TextureOptions::LINEAR);
+            ctx.data_mut(|d| d.get_temp_mut_or_default::<AppIconTextures>(id).0.insert(px, t.clone()));
+            t
+        }
+    };
+    let min = Pos2::new((r.min.x * ppp).round() / ppp, (r.min.y * ppp).round() / ppp);
+    let rect = Rect::from_min_size(min, Vec2::splat(px as f32 / ppp));
+    p.image(tex.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
 }
 
 /// Provider logo, `size` points wide, centred in `r`.
