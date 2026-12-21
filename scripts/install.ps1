@@ -1,5 +1,5 @@
 # Builds Agent Pill and installs it for the current user:
-# %LOCALAPPDATA%\Agent Pill\agent-pill.exe, a Start menu entry and autostart.
+# %LOCALAPPDATA%\Agent Pill\agent-pill.exe, a Start menu entry and autostart (HKCU Run, same as the setting).
 # Removes an older installation under the former name "Agent Island" first.
 $ErrorActionPreference = "Stop"
 $root = Resolve-Path (Join-Path $PSScriptRoot "..")
@@ -23,11 +23,12 @@ $exe = Join-Path $dir "agent-pill.exe"
 Copy-Item (Join-Path $root "target\release\agent-pill.exe") $exe -Force
 
 $sh = New-Object -ComObject WScript.Shell
-foreach ($folder in @([Environment]::GetFolderPath("Programs"), [Environment]::GetFolderPath("Startup"))) {
-    $s = $sh.CreateShortcut((Join-Path $folder "Agent Pill.lnk"))
-    $s.TargetPath = $exe
-    $s.WorkingDirectory = $dir
-    $s.Save()
-}
+$s = $sh.CreateShortcut((Join-Path ([Environment]::GetFolderPath("Programs")) "Agent Pill.lnk"))
+$s.TargetPath = $exe
+$s.WorkingDirectory = $dir
+$s.Save()
+# autostart was a Startup shortcut before; now the Run value that Settings switches
+Remove-Item (Join-Path ([Environment]::GetFolderPath("Startup")) "Agent Pill.lnk") -ErrorAction SilentlyContinue
+Set-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "Agent Pill" -Value "`"$exe`""
 Start-Process $exe
 Write-Output "Installed: $exe (Start menu and autostart)"

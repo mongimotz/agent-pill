@@ -42,7 +42,7 @@ pub struct Win {
 }
 
 /// Fonts like the old web pages: Segoe UI, semibold and bold as named families.
-fn fonts() -> egui::FontDefinitions {
+pub fn fonts() -> egui::FontDefinitions {
     let dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into()) + "\\Fonts\\";
     let mut defs = egui::FontDefinitions::default();
     let fallback: Vec<String> = defs.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or_default();

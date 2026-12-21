@@ -17,6 +17,8 @@ pub struct SettingsView {
     pub s: Settings,
     dir: String,
     drag: Option<(String, Option<u8>)>,
+    autostart: bool,
+    autostart_err: Option<String>,
 }
 
 const GROUP: Color32 = Color32::from_rgb(0x25, 0x25, 0x27);
@@ -201,7 +203,7 @@ fn ago(ms: i64) -> String {
 
 impl SettingsView {
     pub fn new(s: Settings) -> SettingsView {
-        SettingsView { dir: s.history_dir.clone(), s, drag: None }
+        SettingsView { dir: s.history_dir.clone(), s, drag: None, autostart: crate::autostart::enabled(), autostart_err: None }
     }
 
     pub fn ui(&mut self, root: &mut Ui, snap: &Snapshot, actions: &mut Vec<Action>) {
@@ -339,6 +341,21 @@ impl SettingsView {
             });
             self.s.budget = v;
             hint(ui, "The API value is what the same work would cost at API list prices. Plans charge a fixed price instead.", false);
+            hr(ui);
+
+            let mut on = self.autostart;
+            let sub = match &self.autostart_err {
+                Some(e) => format!("⚠ Could not change it: {e}"),
+                None => "Starts Agent Pill when you sign in".to_string(),
+            };
+            row(ui, Ico::Kind("pill"), "Start with Windows", &sub, false, 50.0, |ui| {
+                if switch(ui, &mut on) {
+                    match crate::autostart::set(on) {
+                        Ok(()) => { self.autostart = on; self.autostart_err = None; }
+                        Err(e) => self.autostart_err = Some(e),
+                    }
+                }
+            });
             hr(ui);
 
             let mut on = self.s.price_updates;

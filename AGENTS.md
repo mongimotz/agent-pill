@@ -10,4 +10,8 @@ Native Windows app in Rust (no Tauri, no WebView2). Windows only. Modelled on Vo
 - `settings.rs`: `%APPDATA%\agent-pill\settings.json`. `history.rs`: per-device daily totals; per day the logs win unless the saved day has more tokens (logs deleted). Periods and activity use saved + fresh + other devices; today's hourly trend uses only local logs.
 - Auto-hiding taskbar: in taskbar mode the pill floats above the screen edge while the taskbar is hidden (setting `pill_when_hidden`).
 - Build: `cargo build --release`. Install: `scripts/install.ps1` (stops the running app first, since the exe is locked).
+- Autostart: `autostart.rs`, HKCU `...\CurrentVersion\Run` value "Agent Pill" (switch in Settings; install.ps1 sets the same value). On start the path is refreshed if enabled.
+- Release: push tag `vX.Y.Z` (match Cargo.toml version) → `.github/workflows/release.yml` builds and publishes `agent-pill.exe`. License MIT.
+- README images: `scripts/screenshots.ps1` (builds with `--features screenshots`, runs `agent-pill.exe --screenshots docs`; demo data in `src/screenshots.rs`). Both files are local only (gitignored); a clone builds without them.
+- Known gaps: fast mode is not priced; models missing from OpenRouter have no API value. Codex limits appear only if its logs contain `rate_limits`. Not read: Antigravity app (IDE), Ollama, Cursor, GitHub Copilot.
 - Colours: never tell states apart by colour alone (accessibility). Warnings also use ⚠ text.

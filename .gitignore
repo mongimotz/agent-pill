@@ -1,1 +1,4 @@
 target/
+# README screenshot tool, local only
+src/screenshots.rs
+scripts/screenshots.ps1

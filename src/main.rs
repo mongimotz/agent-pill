@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod agy;
+mod autostart;
 mod gfx;
 mod history;
 mod host;
@@ -10,6 +11,8 @@ mod look;
 mod panel;
 mod pill;
 mod prices;
+#[cfg(feature = "screenshots")]
+mod screenshots;
 mod settings;
 mod settings_view;
 mod stats;
@@ -810,6 +813,17 @@ fn quit(state: &State) {
 }
 
 fn main() {
+    #[cfg(feature = "screenshots")]
+    let args: Vec<String> = std::env::args().collect();
+    #[cfg(feature = "screenshots")]
+    if args.get(1).is_some_and(|a| a == "--screenshots") {
+        // README images from demo data; no window, no logs
+        if let Err(e) = screenshots::run(args.get(2).map_or("docs", |d| d.as_str())) {
+            eprintln!("screenshots: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let _instance = unsafe {
         let h = windows::Win32::System::Threading::CreateMutexW(
             None,
@@ -825,6 +839,10 @@ fn main() {
         let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     register_app_id();
+    // keep the autostart entry pointing to this exe if it was moved
+    if autostart::enabled() {
+        let _ = autostart::set(true);
+    }
     let state: State = Arc::new(Mutex::new(Shared { settings: Settings::load(), ..Default::default() }));
     let s1 = state.clone();
     std::thread::spawn(move || scan_loop(s1));

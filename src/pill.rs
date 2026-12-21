@@ -193,6 +193,13 @@ fn render(segs: &[Seg], w: u32, h: u32, m: &Metrics) -> Option<Pixmap> {
     Some(pm)
 }
 
+/// The pill as an image at 100 % scale (for `--screenshots`).
+#[cfg(feature = "screenshots")]
+pub fn image(segs: &[Seg], h: u32) -> Option<Pixmap> {
+    let m = metrics(1.0);
+    render(segs, layout(None, segs, &m, h as f32).ceil() as u32, h, &m)
+}
+
 // ---------------------------------------------------------------- window
 
 #[cfg(windows)]
