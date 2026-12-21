@@ -362,7 +362,7 @@ mod win {
         let _ = HOST.set(host);
         unsafe {
             let module = GetModuleHandleW(None).ok()?;
-            let class = w!("AgentIslandPill");
+            let class = w!("AgentPillPill");
             let wc = WNDCLASSW {
                 lpfnWndProc: Some(proc),
                 hInstance: module.into(),
@@ -373,7 +373,7 @@ mod win {
             RegisterClassW(&wc);
             let hwnd = CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
-                class, w!("Agent Island"), WS_POPUP, 0, 0, 1, 1, None, None, Some(module.into()), None,
+                class, w!("Agent Pill"), WS_POPUP, 0, 0, 1, 1, None, None, Some(module.into()), None,
             ).ok()?;
             // position every 150 ms (follows a sliding taskbar); content changes at most once a second
             SetTimer(Some(hwnd), 1, 150, None);

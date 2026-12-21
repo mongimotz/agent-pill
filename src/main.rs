@@ -31,7 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 const POLL: Duration = Duration::from_secs(2);
 const SAVE_EVERY: Duration = Duration::from_secs(600);
-const APP_ID: &str = "ch.mongimotz.agent-island";
+const APP_ID: &str = "ch.mongimotz.agent-pill";
 
 /// What the pill needs.
 #[derive(Clone, Default)]
@@ -123,11 +123,11 @@ fn pill_segments(s: &Settings, d: &PillData) -> Vec<Seg> {
 
 // ---------------------------------------------------------------- notifications
 
-/// Registers the app id with a name and icon, so Windows shows toasts as "Agent Island".
+/// Registers the app id with a name and icon, so Windows shows toasts as "Agent Pill".
 fn register_app_id() {
     use windows::core::HSTRING;
     use windows::Win32::System::Registry::*;
-    let dir = std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into())).join("agent-island");
+    let dir = std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into())).join("agent-pill");
     let _ = std::fs::create_dir_all(&dir);
     let icon = dir.join("icon.png");
     let png: &[u8] = include_bytes!("../icons/icon.png");
@@ -136,7 +136,7 @@ fn register_app_id() {
     }
     unsafe {
         let path = HSTRING::from(format!("Software\\Classes\\AppUserModelId\\{APP_ID}"));
-        for (name, value) in [("DisplayName", "Agent Island".to_string()), ("IconUri", icon.to_string_lossy().into_owned())] {
+        for (name, value) in [("DisplayName", "Agent Pill".to_string()), ("IconUri", icon.to_string_lossy().into_owned())] {
             let v: Vec<u16> = value.encode_utf16().chain([0]).collect();
             // creates the key when it is missing
             let _ = RegSetKeyValueW(HKEY_CURRENT_USER, &path, &HSTRING::from(name), REG_SZ.0, Some(v.as_ptr() as *const _), (v.len() * 2) as u32);
@@ -461,7 +461,7 @@ impl App {
         if self.panel_closed_at.is_some_and(|t| t.elapsed() < Duration::from_millis(300)) {
             return; // the click on the pill just closed the panel
         }
-        let Some(mut win) = Win::new(true, "Agent Island", panel::WIDTH, 100.0, None) else { return };
+        let Some(mut win) = Win::new(true, "Agent Pill", panel::WIDTH, 100.0, None) else { return };
         win.w = (panel::WIDTH * win.ppp).round() as u32;
         win.h = (panel_room(&self.state, win.ppp) * win.ppp) as u32;
         {
@@ -491,7 +491,7 @@ impl App {
             }
             return;
         }
-        let Some(win) = Win::new(false, "Agent Island – Einstellungen", 760.0, 860.0, None) else { return };
+        let Some(win) = Win::new(false, "Agent Pill – Einstellungen", 760.0, 860.0, None) else { return };
         settings_view::style(&win.ctx);
         let s = self.state.lock().unwrap().settings.clone();
         let hwnd = win.hwnd;
@@ -553,7 +553,7 @@ impl App {
             Do::Panel(panel::Action::Quit) => quit(&self.state),
             Do::Panel(panel::Action::Close) | Do::ClosePanel => self.close_panel(),
             Do::Settings(settings_view::Action::Save(s)) => save_settings(&self.state, s),
-            Do::Settings(settings_view::Action::TestNote) => notify("Claude ✓ fertig".into(), "Testmeldung von Agent Island".into()),
+            Do::Settings(settings_view::Action::TestNote) => notify("Claude ✓ fertig".into(), "Testmeldung von Agent Pill".into()),
             Do::Settings(settings_view::Action::OpenFolder(p)) => {
                 let _ = std::fs::create_dir_all(&p);
                 let _ = std::process::Command::new("explorer").arg(p).spawn();

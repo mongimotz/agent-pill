@@ -1,4 +1,4 @@
-//! User settings, kept as JSON in %APPDATA%\agent-island\settings.json.
+//! User settings, kept as JSON in %APPDATA%\agent-pill\settings.json.
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -34,7 +34,22 @@ pub struct Settings {
 pub const CARDS: [&str; 7] = ["limits", "spending", "now", "trend", "models", "projects", "activity"];
 
 pub fn app_dir() -> PathBuf {
+    PathBuf::from(std::env::var("APPDATA").unwrap_or_else(|_| ".".into())).join("agent-pill")
+}
+
+/// Folder of the app's former name "Agent Island".
+fn old_app_dir() -> PathBuf {
     PathBuf::from(std::env::var("APPDATA").unwrap_or_else(|_| ".".into())).join("agent-island")
+}
+
+/// Moves settings and history from the former folder, once.
+fn migrate() {
+    let (old, new) = (old_app_dir(), app_dir());
+    if old.exists() && !new.exists() {
+        if let Err(e) = std::fs::rename(&old, &new) {
+            eprintln!("moving {} to {}: {e}", old.display(), new.display());
+        }
+    }
 }
 
 impl Default for Settings {
@@ -63,6 +78,7 @@ impl Default for Settings {
 
 impl Settings {
     pub fn load() -> Settings {
+        migrate();
         let mut s: Settings = std::fs::read_to_string(app_dir().join("settings.json"))
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
@@ -76,6 +92,12 @@ impl Settings {
         s.cards.retain(|c| CARDS.contains(&c.id.as_str()));
         if s.history_dir.trim().is_empty() {
             s.history_dir = Settings::default().history_dir;
+        }
+        // a history folder inside the former app folder moved with it
+        let former = old_app_dir().to_string_lossy().into_owned();
+        if let Some(rest) = s.history_dir.strip_prefix(&former) {
+            s.history_dir = format!("{}{rest}", app_dir().to_string_lossy());
+            let _ = s.save();
         }
         s
     }

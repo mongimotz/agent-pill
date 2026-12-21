@@ -579,7 +579,7 @@ impl SettingsView {
                 ui.add_space(6.0);
             }
         }
-        hint(ui, "So sieht die Island aus. Karten ziehen, um sie zu verschieben, ✕ blendet eine aus, + holt sie zurück. Halbe Karten stehen paarweise nebeneinander, eine allein nimmt die ganze Breite.", true);
+        hint(ui, "So sieht das Panel aus. Karten ziehen, um sie zu verschieben, ✕ blendet eine aus, + holt sie zurück. Halbe Karten stehen paarweise nebeneinander, eine allein nimmt die ganze Breite.", true);
         changed
     }
 }

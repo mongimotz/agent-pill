@@ -26,7 +26,7 @@ pub struct Prices {
 
 fn cache_path() -> PathBuf {
     let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
-    PathBuf::from(base).join("agent-island").join("agent-prices.json")
+    PathBuf::from(base).join("agent-pill").join("agent-prices.json")
 }
 
 impl Prices {

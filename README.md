@@ -1,17 +1,17 @@
-<p align="center"><img src="docs/icon.png" width="96" alt="Agent Island icon"></p>
+<p align="center"><img src="docs/icon.png" width="96" alt="Agent Pill icon"></p>
 
-# Agent Island
+# Agent Pill
 
-A small island for Windows that shows what your coding agents do. It is modelled on the AI Agents island of [Vorssaint](https://github.com/vorssaint/vorssaint-utils) for macOS.
+A small pill for Windows that shows what your coding agents do. It is modelled on the AI Agents island of [Vorssaint](https://github.com/vorssaint/vorssaint-utils) for macOS.
 
 - **Pill**: sits in the taskbar, left of the tray. If the taskbar auto-hides, the pill floats just above the bottom screen edge, so it is always visible. While an agent works, it shows the agent's logo and a timer. Otherwise it shows the session limit of each plan.
 - **Light**: one native Win32 program in Rust, no WebView or browser engine. Panel and settings are drawn with egui and exist only while open. Idle, the app uses about 11 MB of memory; with the panel open about 20 MB.
 - **Panel** (click the pill): limits with reset time and a time-in-window mark, today's API value, running sessions, hourly trend, models, projects, and a 13-week activity grid.
 - **Alerts**: a task finished (minimum length adjustable), near a plan limit, daily API value budget.
-- **Settings** (right-click the pill, or ··· in the panel): agents on/off, cards on/off and order (drag in an island-shaped preview), limits as used or left, which limit, pill position (taskbar, top left/centre/right) and whether it shows while the taskbar is hidden, what the pill shows, alerts, price updates, history folder.
+- **Settings** (right-click the pill, or ··· in the panel): agents on/off, cards on/off and order (drag in a panel-shaped preview), limits as used or left, which limit, pill position (taskbar, top left/centre/right) and whether it shows while the taskbar is hidden, what the pill shows, alerts, price updates, history folder.
 - **Period** (··· in the panel): today, 7 days, 30 days, all time.
 - **Smart choice**: an agent without limits that was not used this week is hidden.
-- **History**: daily totals go to `history-<device>.json` every 10 min and on quit (default `%APPDATA%\agent-island\history`). Days stay counted after the agents delete their logs. Put the folder in iCloud Drive or OneDrive, and the files of your other devices count in the totals. Each device writes only its own file; there is no sync.
+- **History**: daily totals go to `history-<device>.json` every 10 min and on quit (default `%APPDATA%\agent-pill\history`). Days stay counted after the agents delete their logs. Put the folder in iCloud Drive or OneDrive, and the files of your other devices count in the totals. Each device writes only its own file; there is no sync.
 
 <p align="center"><img src="docs/pill.png" alt="Pill with a running Claude session"></p>
 
@@ -29,7 +29,7 @@ Everything is read locally. Prompts and replies are not stored.
 | Claude plan limits | Claude Code's control protocol (`get_usage`, the same data as `/usage`). No model request. |
 | Codex usage, sessions, limits | `~/.codex/sessions/**/*.jsonl` (`token_count` events) |
 | OpenCode usage, sessions | `~/.local/share/opencode/opencode.db` (read-only) |
-| API prices | Vorssaint's public price list on GitHub, downloaded once a day to `%LOCALAPPDATA%\agent-island\` |
+| API prices | Vorssaint's public price list on GitHub, downloaded once a day to `%LOCALAPPDATA%\agent-pill\` |
 
 "API-Wert" is what the same tokens would cost at API list prices. Your plan charges a fixed price instead.
 
@@ -38,11 +38,11 @@ Everything is read locally. Prompts and replies are not stored.
 Needs Rust.
 
 ```
-cargo build --release            # -> target/release/agent-island.exe
+cargo build --release            # -> target/release/agent-pill.exe
 cargo run                        # development
 ```
 
-Install: `powershell -File scripts/install.ps1` builds the app, copies it to `%LOCALAPPDATA%\Agent Island`, and adds a Start menu entry and autostart. No admin rights. It also removes an older install made with the NSIS installer.
+Install: `powershell -File scripts/install.ps1` builds the app, copies it to `%LOCALAPPDATA%\Agent Pill`, and adds a Start menu entry and autostart. No admin rights. It also removes an older install under the former name "Agent Island".
 
 ## Limits
 

@@ -86,7 +86,7 @@ pub fn reg(size: f32) -> egui::FontId {
 }
 
 fn class_name(layered: bool) -> PCWSTR {
-    if layered { w!("AgentIslandPanel") } else { w!("AgentIslandSettings") }
+    if layered { w!("AgentPillPanel") } else { w!("AgentPillSettings") }
 }
 
 pub fn register(proc: WNDPROC) {
