@@ -5,6 +5,7 @@
 A small island for Windows that shows what your coding agents do. It is modelled on the AI Agents island of [Vorssaint](https://github.com/vorssaint/vorssaint-utils) for macOS.
 
 - **Pill**: sits in the taskbar, left of the tray. If the taskbar auto-hides, the pill floats just above the bottom screen edge, so it is always visible. While an agent works, it shows the agent's logo and a timer. Otherwise it shows the session limit of each plan.
+- **Light**: one native Win32 program in Rust, no WebView or browser engine. Panel and settings are drawn with egui and exist only while open. Idle, the app uses about 11 MB of memory; with the panel open about 20 MB.
 - **Panel** (click the pill): limits with reset time and a time-in-window mark, today's API value, running sessions, hourly trend, models, projects, and a 13-week activity grid.
 - **Alerts**: a task finished (minimum length adjustable), near a plan limit, daily API value budget.
 - **Settings** (right-click the pill, or ··· in the panel): agents on/off, cards on/off and order (drag in an island-shaped preview), limits as used or left, which limit, pill position (taskbar, top left/centre/right) and whether it shows while the taskbar is hidden, what the pill shows, alerts, price updates, history folder.
@@ -32,19 +33,16 @@ Everything is read locally. Prompts and replies are not stored.
 
 "API-Wert" is what the same tokens would cost at API list prices. Your plan charges a fixed price instead.
 
-## Build and run
+## Build and install
 
-Needs Rust and Node.
+Needs Rust.
 
 ```
-npm install
-npx tauri build --no-bundle      # -> src-tauri/target/release/agent-island.exe
-npx tauri dev                    # development
+cargo build --release            # -> target/release/agent-island.exe
+cargo run                        # development
 ```
 
-Install: `npx tauri build` makes `src-tauri/target/release/bundle/nsis/Agent Island_<version>_x64-setup.exe`. It installs for the current user into `%LOCALAPPDATA%\Agent Island` (no admin rights). Windows notifications show the app name only for the installed app.
-
-Autostart: `powershell -File scripts/install-autostart.ps1` puts a shortcut into the Startup folder (the installed app if present, else the release build).
+Install: `powershell -File scripts/install.ps1` builds the app, copies it to `%LOCALAPPDATA%\Agent Island`, and adds a Start menu entry and autostart. No admin rights. It also removes an older install made with the NSIS installer.
 
 ## Limits
 

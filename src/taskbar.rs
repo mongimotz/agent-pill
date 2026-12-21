@@ -1,6 +1,4 @@
-//! Places the pill inside the Windows taskbar, left of the tray area.
-//! The pill window is owned by the taskbar, so it stays above it, as
-//! NetSpeedTray does.
+//! Finds the Windows taskbar, its tray area and its monitor.
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
@@ -15,6 +13,7 @@ mod imp {
     use super::Rect;
     use windows::core::w;
     use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTOPRIMARY};
     use windows::Win32::UI::WindowsAndMessaging::*;
 
     fn rect(h: HWND) -> Option<Rect> {
@@ -26,18 +25,20 @@ mod imp {
     pub fn taskbar() -> Option<(isize, Rect, Option<Rect>)> {
         unsafe {
             let tb = FindWindowW(w!("Shell_TrayWnd"), None).ok()?;
-            let tray = FindWindowExW(tb, None, w!("TrayNotifyWnd"), None).ok().and_then(rect);
+            let tray = FindWindowExW(Some(tb), None, w!("TrayNotifyWnd"), None).ok().and_then(rect);
             Some((tb.0 as isize, rect(tb)?, tray))
         }
     }
 
-    pub fn attach(pill: isize, taskbar: isize) {
+    /// The monitor that holds the taskbar.
+    pub fn primary_screen() -> Rect {
         unsafe {
-            let h = HWND(pill as _);
-            if GetWindowLongPtrW(h, GWLP_HWNDPARENT) != taskbar {
-                SetWindowLongPtrW(h, GWLP_HWNDPARENT, taskbar);
-            }
-            let _ = SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            let tb = FindWindowW(w!("Shell_TrayWnd"), None).unwrap_or_default();
+            let mon = MonitorFromWindow(tb, MONITOR_DEFAULTTOPRIMARY);
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let _ = GetMonitorInfoW(mon, &mut mi);
+            let r = mi.rcMonitor;
+            Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom }
         }
     }
 
@@ -70,7 +71,9 @@ pub fn taskbar() -> Option<(isize, Rect, Option<Rect>)> {
     None
 }
 #[cfg(not(windows))]
-pub fn attach(_: isize, _: isize) {}
+pub fn primary_screen() -> Rect {
+    Rect::default()
+}
 #[cfg(not(windows))]
 pub fn fullscreen_app(_: Rect) -> bool {
     false

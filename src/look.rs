@@ -1,0 +1,271 @@
+//! Shared look: colours, number formats, limit helpers, logos and icons.
+
+use crate::settings::Settings;
+use crate::usage::LimitWindow;
+use egui::epaint::{CircleShape, PathShape, PathStroke};
+use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, Vec2};
+
+pub const TEXT: Color32 = Color32::from_rgb(0xf2, 0xf2, 0xf3);
+pub const DIM: Color32 = Color32::from_rgb(0x8e, 0x8e, 0x93);
+pub const CARD: Color32 = Color32::from_rgb(0x16, 0x16, 0x18);
+pub const TRACK: Color32 = Color32::from_rgb(0x2a, 0x2a, 0x2d);
+pub const WARN: Color32 = Color32::from_rgb(0xff, 0xb0, 0x20);
+pub const BLUE: Color32 = Color32::from_rgb(0x0a, 0x84, 0xff);
+pub const PROVIDER: [Color32; 3] = [
+    Color32::from_rgb(0xd9, 0x77, 0x57),
+    Color32::from_rgb(0x7f, 0x8c, 0xff),
+    Color32::from_rgb(0x3f, 0xb6, 0xa8),
+];
+pub const NAMES: [&str; 3] = ["Claude", "Codex", "OpenCode"];
+
+pub fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+// ---------------------------------------------------------------- formats
+
+pub fn clock(ms: i64) -> String {
+    let s = (ms / 1000).max(0);
+    let (h, m, r) = (s / 3600, s % 3600 / 60, s % 60);
+    if h > 0 { format!("{h}:{m:02}:{r:02}") } else { format!("{m}:{r:02}") }
+}
+
+pub fn until(ms: i64) -> String {
+    let min = ((ms as f64) / 60000.0).round().max(0.0) as i64;
+    if min >= 1440 {
+        format!("{}d {}h", min / 1440, min % 1440 / 60)
+    } else if min >= 60 {
+        format!("{}h {}m", min / 60, min % 60)
+    } else {
+        format!("{min}m")
+    }
+}
+
+pub fn money(v: f64) -> String {
+    if v < 1000.0 {
+        return format!("${v:.2}");
+    }
+    let s = (v.round() as i64).to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    format!("${out}")
+}
+
+pub fn tokens(n: u64) -> String {
+    let f = n as f64;
+    if f >= 1e9 {
+        format!("{:.1}B", f / 1e9)
+    } else if f >= 1e6 {
+        format!("{:.1}M", f / 1e6)
+    } else if f >= 1e3 {
+        format!("{}K", (f / 1e3).round())
+    } else {
+        n.to_string()
+    }
+}
+
+// ---------------------------------------------------------------- limits
+
+/// Expected use at the reset if the pace so far goes on.
+pub fn projected(w: &LimitWindow, now: i64) -> f64 {
+    match w.resets_at {
+        Some(r) if w.minutes > 0.0 => {
+            let total = w.minutes * 60_000.0;
+            let elapsed = (1.0 - (r - now) as f64 / total).clamp(0.15, 1.0); // early in a window the pace is noisy
+            w.used / elapsed
+        }
+        _ => w.used,
+    }
+}
+
+/// The window to show: automatic (the one that gets tight, else the 5-hour one), most used, session or week.
+pub fn focused<'a>(ws: &'a [LimitWindow], focus: &str, limit_at: f64, now: i64) -> Option<&'a LimitWindow> {
+    let session = ws.iter().find(|w| w.label == "Session");
+    let week = ws.iter().find(|w| w.label == "Week");
+    match focus {
+        "session" => session.or(ws.first()),
+        "week" => week.or(ws.first()),
+        "most" => ws.iter().max_by(|a, b| a.used.total_cmp(&b.used)),
+        _ => ws
+            .iter()
+            .filter(|w| projected(w, now) >= 90.0 || w.used >= limit_at)
+            .max_by(|a, b| projected(a, now).total_cmp(&projected(b, now)))
+            .or(session)
+            .or(ws.first()),
+    }
+}
+
+pub fn shown_pct(w: &LimitWindow, s: &Settings) -> f64 {
+    let used = w.used.clamp(0.0, 100.0);
+    if s.limits_as == "left" { 100.0 - used } else { used }
+}
+
+pub fn tag(w: &LimitWindow) -> &'static str {
+    if w.label == "Week" { "Woche" } else { "5h" }
+}
+
+pub fn limit_tip(w: &LimitWindow, now: i64) -> String {
+    let left = w.resets_at.map(|r| format!(" · Reset in {}", until(r - now))).unwrap_or_default();
+    format!(
+        "{}: {:.0} % verbraucht{left} · Prognose beim Reset {:.0} %",
+        if w.label == "Week" { "Wochenlimit" } else { "5h-Limit" },
+        w.used,
+        projected(w, now)
+    )
+}
+
+// ---------------------------------------------------------------- drawing
+
+/// Maps the 24-unit design box of an icon onto `r`.
+struct Box24 {
+    r: Rect,
+}
+impl Box24 {
+    fn p(&self, x: f32, y: f32) -> Pos2 {
+        Pos2::new(self.r.min.x + x / 24.0 * self.r.width(), self.r.min.y + y / 24.0 * self.r.height())
+    }
+    fn s(&self, v: f32) -> f32 {
+        v / 24.0 * self.r.width()
+    }
+}
+
+fn line(p: &Painter, b: &Box24, pts: &[(f32, f32)], closed: bool, w: f32, c: Color32) {
+    let pts: Vec<Pos2> = pts.iter().map(|&(x, y)| b.p(x, y)).collect();
+    let stroke = PathStroke::new(b.s(w), c);
+    p.add(Shape::Path(if closed { PathShape::closed_line(pts, stroke) } else { PathShape::line(pts, stroke) }));
+}
+
+fn rrect(p: &Painter, b: &Box24, x: f32, y: f32, w: f32, h: f32, r: f32, fill: Option<Color32>, stroke: Option<(f32, Color32)>) {
+    let rect = Rect::from_min_max(b.p(x, y), b.p(x + w, y + h));
+    if let Some(f) = fill {
+        p.rect_filled(rect, b.s(r), f);
+    }
+    if let Some((sw, c)) = stroke {
+        p.rect_stroke(rect, b.s(r), Stroke::new(b.s(sw), c), egui::StrokeKind::Middle);
+    }
+}
+
+fn circle(p: &Painter, b: &Box24, x: f32, y: f32, r: f32, w: f32, c: Color32) {
+    p.add(CircleShape::stroke(b.p(x, y), b.s(r), Stroke::new(b.s(w), c)));
+}
+
+/// Provider logo, `size` points wide, centred in `r`.
+pub fn logo(p: &Painter, provider: u8, r: Rect, color: Option<Color32>) {
+    let c = color.unwrap_or(PROVIDER[provider as usize % 3]);
+    let b = Box24 { r };
+    match provider {
+        0 => {
+            // eight-point sparkle, filled as convex kites around the centre
+            let pts = [
+                (12.0, 1.5), (13.9, 8.6), (20.8, 6.0), (15.9, 11.6), (20.8, 17.2), (13.9, 14.6),
+                (12.0, 22.5), (10.1, 15.4), (3.2, 18.0), (8.1, 12.4), (3.2, 6.8), (10.1, 9.4),
+            ];
+            for k in (0..12).step_by(2) {
+                let inner_a = pts[(k + 11) % 12];
+                let outer = pts[k];
+                let inner_b = pts[k + 1];
+                let poly = vec![b.p(12.0, 12.0), b.p(inner_a.0, inner_a.1), b.p(outer.0, outer.1), b.p(inner_b.0, inner_b.1)];
+                p.add(Shape::convex_polygon(poly, c, Stroke::NONE));
+            }
+        }
+        1 => {
+            line(p, &b, &[(8.0, 7.0), (3.0, 12.0), (8.0, 17.0)], false, 2.2, c);
+            line(p, &b, &[(16.0, 7.0), (21.0, 12.0), (16.0, 17.0)], false, 2.2, c);
+            line(p, &b, &[(13.5, 4.5), (10.5, 19.5)], false, 2.2, c);
+        }
+        _ => {
+            rrect(p, &b, 3.0, 4.0, 18.0, 16.0, 3.0, None, Some((2.2, c)));
+            line(p, &b, &[(7.5, 10.0), (10.5, 12.5), (7.5, 15.0)], false, 2.2, c);
+            line(p, &b, &[(13.0, 15.0), (17.0, 15.0)], false, 2.2, c);
+        }
+    }
+}
+
+/// Small line icons, drawn after the old SVGs.
+pub fn icon(p: &Painter, kind: &str, r: Rect, c: Color32) {
+    let b = Box24 { r };
+    match kind {
+        "spending" | "spend" => {
+            circle(p, &b, 12.0, 12.0, 9.0, 2.0, c);
+            line(p, &b, &[(14.8, 9.2), (13.6, 8.0), (12.0, 7.7), (10.2, 8.1), (9.3, 9.7), (10.2, 11.2), (12.0, 11.8), (14.0, 12.5), (14.9, 14.1), (13.9, 15.8), (12.0, 16.3), (10.0, 15.9), (9.0, 14.7)], false, 2.0, c);
+            line(p, &b, &[(12.0, 6.0), (12.0, 7.7)], false, 2.0, c);
+            line(p, &b, &[(12.0, 16.3), (12.0, 18.0)], false, 2.0, c);
+        }
+        "now" | "pulse" => line(p, &b, &[(3.0, 12.0), (7.0, 12.0), (10.0, 5.0), (14.0, 19.0), (17.0, 12.0), (21.0, 12.0)], false, 2.0, c),
+        "trend" => {
+            rrect(p, &b, 3.0, 12.0, 4.0, 9.0, 1.0, Some(c), None);
+            rrect(p, &b, 10.0, 6.0, 4.0, 15.0, 1.0, Some(c), None);
+            rrect(p, &b, 17.0, 9.0, 4.0, 12.0, 1.0, Some(c), None);
+        }
+        "models" => {
+            rrect(p, &b, 6.0, 6.0, 12.0, 12.0, 2.0, None, Some((2.0, c)));
+            for (a, bb) in [((9.0, 2.0), (9.0, 6.0)), ((15.0, 2.0), (15.0, 6.0)), ((9.0, 18.0), (9.0, 22.0)), ((15.0, 18.0), (15.0, 22.0)),
+                ((2.0, 9.0), (6.0, 9.0)), ((2.0, 15.0), (6.0, 15.0)), ((18.0, 9.0), (22.0, 9.0)), ((18.0, 15.0), (22.0, 15.0))] {
+                line(p, &b, &[a, bb], false, 2.0, c);
+            }
+        }
+        "projects" | "folder" => line(p, &b, &[(3.0, 6.5), (4.5, 5.0), (9.0, 5.0), (11.0, 7.5), (19.5, 7.5), (21.0, 9.0), (21.0, 18.5), (19.5, 20.0), (4.5, 20.0), (3.0, 18.5)], true, 2.0, c),
+        "activity" => {
+            for (x, y, o) in [(3.0, 3.0, 1.0), (10.0, 3.0, 1.0), (17.0, 3.0, 1.0), (3.0, 10.0, 1.0), (10.0, 10.0, 1.0), (17.0, 10.0, 0.5), (3.0, 17.0, 1.0), (10.0, 17.0, 0.5)] {
+                rrect(p, &b, x, y, 5.0, 5.0, 1.0, Some(c.gamma_multiply(o)), None);
+            }
+        }
+        "limits" => {
+            circle(p, &b, 12.0, 13.0, 8.0, 2.0, c);
+            line(p, &b, &[(12.0, 13.0), (16.0, 9.0)], false, 2.0, c);
+            line(p, &b, &[(12.0, 3.0), (12.0, 5.0)], false, 2.0, c);
+        }
+        "pill" => rrect(p, &b, 3.0, 8.0, 18.0, 8.0, 4.0, None, Some((2.0, c))),
+        "check" => {
+            circle(p, &b, 12.0, 12.0, 9.0, 2.0, c);
+            line(p, &b, &[(8.0, 12.5), (10.5, 15.0), (16.0, 9.5)], false, 2.0, c);
+        }
+        "timer" => {
+            circle(p, &b, 12.0, 13.0, 8.0, 2.0, c);
+            line(p, &b, &[(12.0, 9.0), (12.0, 13.0), (14.5, 15.0)], false, 2.0, c);
+            line(p, &b, &[(9.0, 2.0), (15.0, 2.0)], false, 2.0, c);
+        }
+        "warn" => {
+            line(p, &b, &[(12.0, 3.0), (22.0, 21.0), (2.0, 21.0)], true, 2.0, c);
+            line(p, &b, &[(12.0, 10.0), (12.0, 15.0)], false, 2.0, c);
+            line(p, &b, &[(12.0, 18.0), (12.0, 18.5)], false, 2.0, c);
+        }
+        "sync" => {
+            let arc = |a0: f32, a1: f32| -> Vec<(f32, f32)> {
+                (0..=10).map(|i| {
+                    let a = (a0 + (a1 - a0) * i as f32 / 10.0).to_radians();
+                    (12.0 + 8.0 * a.cos(), 12.0 + 8.0 * a.sin())
+                }).collect()
+            };
+            line(p, &b, &arc(200.0, 340.0), false, 2.0, c);
+            line(p, &b, &arc(20.0, 160.0), false, 2.0, c);
+            line(p, &b, &[(4.0, 4.0), (4.0, 9.0), (9.0, 9.0)], false, 2.0, c);
+            line(p, &b, &[(20.0, 20.0), (20.0, 15.0), (15.0, 15.0)], false, 2.0, c);
+        }
+        "idle" => {
+            // crescent moon
+            let pts: Vec<(f32, f32)> = (0..=20)
+                .map(|i| {
+                    let a = (60.0 + 300.0 * i as f32 / 20.0f32).to_radians();
+                    (12.0 + 8.0 * a.cos(), 12.0 + 8.0 * a.sin())
+                })
+                .chain((0..=12).map(|i| {
+                    let a = (40.0 - 220.0 * i as f32 / 12.0f32).to_radians();
+                    (16.0 + 5.0 * a.cos(), 9.0 + 5.0 * a.sin())
+                }))
+                .collect();
+            line(p, &b, &pts, true, 2.0, c);
+        }
+        _ => {}
+    }
+}
+
+/// Square icon rect of `size` at the left of `r`, vertically centred.
+pub fn icon_rect(left: f32, cy: f32, size: f32) -> Rect {
+    Rect::from_center_size(Pos2::new(left + size / 2.0, cy), Vec2::splat(size))
+}
