@@ -1,11 +1,11 @@
 //! Numbers for the panel: periods, trend bars, activity grid.
 
 use crate::history::{Agg, Day, Days};
-use crate::usage::{LimitWindow, PROVIDER_IDS};
+use crate::usage::{LimitWindow, N, PROVIDER_IDS};
 use chrono::{Datelike, Local, NaiveDate};
 use std::collections::HashMap;
 
-pub const PERIODS: [(&str, &str); 4] = [("today", "Heute"), ("week", "7 Tage"), ("month", "30 Tage"), ("all", "Gesamt")];
+pub const PERIODS: [(&str, &str); 4] = [("today", "Today"), ("week", "7 days"), ("month", "30 days"), ("all", "All time")];
 
 pub fn period_index(id: &str) -> usize {
     PERIODS.iter().position(|(k, _)| *k == id).unwrap_or(0)
@@ -41,7 +41,7 @@ pub struct Row {
 
 #[derive(Clone, Default)]
 pub struct Trend {
-    pub bars: Vec<[f64; 3]>,
+    pub bars: Vec<[f64; N]>,
     pub labels: Vec<String>,
 }
 
@@ -50,7 +50,7 @@ pub struct Period {
     pub cost: f64,
     pub tokens: u64,
     pub cache_pct: f64,
-    pub by: [f64; 3],
+    pub by: [f64; N],
     pub trend: Trend,
     pub models: Vec<Row>,
     pub projects: Vec<Row>,
@@ -80,7 +80,7 @@ pub struct HistInfo {
 #[derive(Clone, Default)]
 pub struct Snapshot {
     pub ready: bool,
-    pub providers: [Prov; 3],
+    pub providers: [Prov; N],
     pub live: Vec<Live>,
     pub periods: [Period; 4],
     pub activity: Activity,
@@ -99,8 +99,8 @@ fn date(s: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()
 }
 
-pub fn day_cost(day: Option<&Day>, enabled: &[bool; 3]) -> [f64; 3] {
-    let mut out = [0f64; 3];
+pub fn day_cost(day: Option<&Day>, enabled: &[bool; N]) -> [f64; N] {
+    let mut out = [0f64; N];
     for ((p, _, _), a) in day.into_iter().flatten() {
         let i = pid(p);
         if enabled[i] {
@@ -110,7 +110,7 @@ pub fn day_cost(day: Option<&Day>, enabled: &[bool; 3]) -> [f64; 3] {
     out
 }
 
-pub fn period(days: &Days, from: Option<NaiveDate>, enabled: &[bool; 3], trend: Trend) -> Period {
+pub fn period(days: &Days, from: Option<NaiveDate>, enabled: &[bool; N], trend: Trend) -> Period {
     let mut p = Period { trend, ..Default::default() };
     let mut cached = 0u64;
     let mut models: HashMap<(String, usize), Agg> = HashMap::new();
@@ -147,30 +147,30 @@ pub fn period(days: &Days, from: Option<NaiveDate>, enabled: &[bool; 3], trend: 
     p
 }
 
-const WD: [&str; 7] = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"];
-const MON: [&str; 12] = ["Jan", "Feb", "Mär", "Apr", "Mai", "Jun", "Jul", "Aug", "Sep", "Okt", "Nov", "Dez"];
+const WD: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const MON: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
-pub fn hourly_trend(hours: [[f64; 3]; 24], enabled: &[bool; 3]) -> Trend {
-    let bars = hours.iter().map(|h| [0, 1, 2].map(|i| if enabled[i] { h[i] } else { 0.0 })).collect();
+pub fn hourly_trend(hours: [[f64; N]; 24], enabled: &[bool; N]) -> Trend {
+    let bars = hours.iter().map(|h| std::array::from_fn(|i| if enabled[i] { h[i] } else { 0.0 })).collect();
     Trend { bars, labels: (0..24).map(|h| format!("{h:02}:00")).collect() }
 }
 
-pub fn daily_trend(days: &Days, n: i64, enabled: &[bool; 3]) -> Trend {
+pub fn daily_trend(days: &Days, n: i64, enabled: &[bool; N]) -> Trend {
     let today = Local::now().date_naive();
     let mut t = Trend::default();
     for k in (0..n).rev() {
         let d = today - chrono::Duration::days(k);
         t.bars.push(day_cost(days.get(&d.to_string()), enabled));
         t.labels.push(if n <= 7 {
-            format!("{} {}", WD[d.weekday().num_days_from_monday() as usize], d.format("%d.%m."))
+            format!("{} {}", WD[d.weekday().num_days_from_monday() as usize], d.format("%b %-d"))
         } else {
-            d.format("%d.%m.").to_string()
+            d.format("%b %-d").to_string()
         });
     }
     t
 }
 
-pub fn monthly_trend(days: &Days, enabled: &[bool; 3]) -> Trend {
+pub fn monthly_trend(days: &Days, enabled: &[bool; N]) -> Trend {
     let today = Local::now().date_naive();
     let first = days.keys().find_map(|d| date(d)).unwrap_or(today);
     // at least 6 months, so a short history still reads as a chart
@@ -179,10 +179,10 @@ pub fn monthly_trend(days: &Days, enabled: &[bool; 3]) -> Trend {
     let mut t = Trend::default();
     while (y, m) <= (today.year(), today.month()) {
         let prefix = format!("{y:04}-{m:02}");
-        let mut sum = [0f64; 3];
+        let mut sum = [0f64; N];
         for (_, day) in days.range(prefix.clone()..format!("{prefix}~")) {
             let c = day_cost(Some(day), enabled);
-            for i in 0..3 {
+            for i in 0..N {
                 sum[i] += c[i];
             }
         }
@@ -197,7 +197,7 @@ pub fn monthly_trend(days: &Days, enabled: &[bool; 3]) -> Trend {
     t
 }
 
-pub fn activity(days: &Days, enabled: &[bool; 3]) -> Activity {
+pub fn activity(days: &Days, enabled: &[bool; N]) -> Activity {
     let today = Local::now().date_naive();
     let n = crate::usage::HISTORY_DAYS;
     let first = today - chrono::Duration::days(n - 1);

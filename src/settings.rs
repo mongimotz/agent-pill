@@ -1,7 +1,14 @@
 //! User settings, kept as JSON in %APPDATA%\agent-pill\settings.json.
 
 use serde::{Deserialize, Serialize};
+use crate::usage::N;
 use std::path::PathBuf;
+
+/// Reads the provider switches; files from older versions have fewer, the new ones start on.
+fn providers<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[bool; N], D::Error> {
+    let v: Vec<bool> = Vec::deserialize(d)?;
+    Ok(std::array::from_fn(|i| v.get(i).copied().unwrap_or(true)))
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Card {
@@ -12,7 +19,8 @@ pub struct Card {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    pub providers: [bool; 3], // claude, codex, opencode
+    #[serde(deserialize_with = "providers")]
+    pub providers: [bool; N], // claude, codex, opencode, antigravity
     pub cards: Vec<Card>,
     pub limits_as: String,   // "used" | "left"
     pub limit_focus: String, // "smart" | "most" | "session" | "week"
@@ -55,7 +63,7 @@ fn migrate() {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            providers: [true; 3],
+            providers: [true; N],
             cards: CARDS.iter().map(|id| Card { id: id.to_string(), on: true }).collect(),
             limits_as: "used".into(),
             limit_focus: "smart".into(),

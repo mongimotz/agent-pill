@@ -35,7 +35,7 @@ fn ms(s: &Value) -> Option<i64> {
 }
 
 pub fn fetch() -> Result<ClaudeLimits, String> {
-    let exe = find_claude().ok_or("Claude Code nicht gefunden")?;
+    let exe = find_claude().ok_or("Claude Code not found")?;
     let mut cmd = Command::new(exe);
     cmd.args([
         "--print", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
@@ -77,11 +77,11 @@ pub fn fetch() -> Result<ClaudeLimits, String> {
         writeln!(stdin, "{msg}").map_err(|e| e.to_string())?;
         stdin.flush().map_err(|e| e.to_string())?;
         loop {
-            let v = rx.recv_timeout(Duration::from_secs(25)).map_err(|_| "Claude Code antwortet nicht".to_string())?;
+            let v = rx.recv_timeout(Duration::from_secs(25)).map_err(|_| "Claude Code does not answer".to_string())?;
             if v["type"] == "control_response" && v["response"]["request_id"] == id {
                 let r = &v["response"];
                 if r["subtype"] != "success" {
-                    return Err(r["error"].as_str().unwrap_or("Fehler").to_string());
+                    return Err(r["error"].as_str().unwrap_or("Error").to_string());
                 }
                 return Ok(r["response"].clone());
             }
@@ -94,7 +94,7 @@ pub fn fetch() -> Result<ClaudeLimits, String> {
     let r = result?;
 
     if r["rate_limits_available"] != true {
-        return Err("Nicht bei Claude angemeldet".into());
+        return Err("Not signed in to Claude".into());
     }
     let rl = &r["rate_limits"];
     let mut windows = vec![];

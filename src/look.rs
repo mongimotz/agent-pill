@@ -1,7 +1,7 @@
 //! Shared look: colours, number formats, limit helpers, logos and icons.
 
 use crate::settings::Settings;
-use crate::usage::LimitWindow;
+use crate::usage::{LimitWindow, N};
 use egui::epaint::{CircleShape, PathShape, PathStroke};
 use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, Vec2};
 
@@ -11,12 +11,13 @@ pub const CARD: Color32 = Color32::from_rgb(0x16, 0x16, 0x18);
 pub const TRACK: Color32 = Color32::from_rgb(0x2a, 0x2a, 0x2d);
 pub const WARN: Color32 = Color32::from_rgb(0xff, 0xb0, 0x20);
 pub const BLUE: Color32 = Color32::from_rgb(0x0a, 0x84, 0xff);
-pub const PROVIDER: [Color32; 3] = [
+pub const PROVIDER: [Color32; N] = [
     Color32::from_rgb(0xd9, 0x77, 0x57),
     Color32::from_rgb(0x7f, 0x8c, 0xff),
     Color32::from_rgb(0x3f, 0xb6, 0xa8),
+    Color32::from_rgb(0xd0, 0x7c, 0xe0),
 ];
-pub const NAMES: [&str; 3] = ["Claude", "Codex", "OpenCode"];
+pub const NAMES: [&str; N] = ["Claude", "Codex", "OpenCode", "Antigravity"];
 
 pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -106,14 +107,14 @@ pub fn shown_pct(w: &LimitWindow, s: &Settings) -> f64 {
 }
 
 pub fn tag(w: &LimitWindow) -> &'static str {
-    if w.label == "Week" { "Woche" } else { "5h" }
+    if w.label == "Week" { "week" } else { "5h" }
 }
 
 pub fn limit_tip(w: &LimitWindow, now: i64) -> String {
-    let left = w.resets_at.map(|r| format!(" · Reset in {}", until(r - now))).unwrap_or_default();
+    let left = w.resets_at.map(|r| format!(" · resets in {}", until(r - now))).unwrap_or_default();
     format!(
-        "{}: {:.0} % verbraucht{left} · Prognose beim Reset {:.0} %",
-        if w.label == "Week" { "Wochenlimit" } else { "5h-Limit" },
+        "{}: {:.0}% used{left} · projected at reset {:.0}%",
+        if w.label == "Week" { "Weekly limit" } else { "5-hour limit" },
         w.used,
         projected(w, now)
     )
@@ -155,35 +156,32 @@ fn circle(p: &Painter, b: &Box24, x: f32, y: f32, r: f32, w: f32, c: Color32) {
 }
 
 /// Provider logo, `size` points wide, centred in `r`.
+/// Logo textures per context, by provider and pixel size.
+#[derive(Clone, Default)]
+struct LogoTextures(std::collections::HashMap<(u8, u32), egui::TextureHandle>);
+
+/// The agent's real logo, tinted, drawn into `r` (square).
 pub fn logo(p: &Painter, provider: u8, r: Rect, color: Option<Color32>) {
-    let c = color.unwrap_or(PROVIDER[provider as usize % 3]);
-    let b = Box24 { r };
-    match provider {
-        0 => {
-            // eight-point sparkle, filled as convex kites around the centre
-            let pts = [
-                (12.0, 1.5), (13.9, 8.6), (20.8, 6.0), (15.9, 11.6), (20.8, 17.2), (13.9, 14.6),
-                (12.0, 22.5), (10.1, 15.4), (3.2, 18.0), (8.1, 12.4), (3.2, 6.8), (10.1, 9.4),
-            ];
-            for k in (0..12).step_by(2) {
-                let inner_a = pts[(k + 11) % 12];
-                let outer = pts[k];
-                let inner_b = pts[k + 1];
-                let poly = vec![b.p(12.0, 12.0), b.p(inner_a.0, inner_a.1), b.p(outer.0, outer.1), b.p(inner_b.0, inner_b.1)];
-                p.add(Shape::convex_polygon(poly, c, Stroke::NONE));
-            }
+    let c = color.unwrap_or(PROVIDER[provider as usize % N]);
+    let ctx = p.ctx();
+    let ppp = ctx.pixels_per_point();
+    let px = (r.width() * ppp).round().max(1.0) as u32;
+    let id = egui::Id::NULL.with("logo-textures");
+    let key = (provider, px);
+    let tex = match ctx.data(|d| d.get_temp::<LogoTextures>(id).and_then(|t| t.0.get(&key).cloned())) {
+        Some(t) => t,
+        None => {
+            let Some(pm) = crate::logos::white(provider, px) else { return };
+            let img = egui::ColorImage::from_rgba_premultiplied([px as usize, px as usize], pm.data());
+            let t = ctx.load_texture(format!("logo-{provider}-{px}"), img, egui::TextureOptions::LINEAR);
+            ctx.data_mut(|d| d.get_temp_mut_or_default::<LogoTextures>(id).0.insert(key, t.clone()));
+            t
         }
-        1 => {
-            line(p, &b, &[(8.0, 7.0), (3.0, 12.0), (8.0, 17.0)], false, 2.2, c);
-            line(p, &b, &[(16.0, 7.0), (21.0, 12.0), (16.0, 17.0)], false, 2.2, c);
-            line(p, &b, &[(13.5, 4.5), (10.5, 19.5)], false, 2.2, c);
-        }
-        _ => {
-            rrect(p, &b, 3.0, 4.0, 18.0, 16.0, 3.0, None, Some((2.2, c)));
-            line(p, &b, &[(7.5, 10.0), (10.5, 12.5), (7.5, 15.0)], false, 2.2, c);
-            line(p, &b, &[(13.0, 15.0), (17.0, 15.0)], false, 2.2, c);
-        }
-    }
+    };
+    // whole pixels keep the edges sharp
+    let min = Pos2::new((r.min.x * ppp).round() / ppp, (r.min.y * ppp).round() / ppp);
+    let rect = Rect::from_min_size(min, Vec2::splat(px as f32 / ppp));
+    p.image(tex.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), c);
 }
 
 /// Small line icons, drawn after the old SVGs.

@@ -1,9 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod agy;
 mod gfx;
 mod history;
 mod host;
 mod limits;
+mod logos;
 mod look;
 mod panel;
 mod pill;
@@ -25,7 +27,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use usage::{LimitWindow, Scanner, Turn, CLAUDE, IDLE_TURN_MS, OPENCODE};
+use usage::{LimitWindow, Scanner, Turn, ANTIGRAVITY, CLAUDE, IDLE_TURN_MS, N, OPENCODE};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -102,7 +104,7 @@ fn pill_segments(s: &Settings, d: &PillData) -> Vec<Seg> {
         return segs;
     }
     match s.pill_idle.as_str() {
-        "spend" => vec![Seg::Logo(CLAUDE), Seg::Text(money(d.today_cost), text), Seg::Small("heute".into(), dim)],
+        "spend" => vec![Seg::Logo(CLAUDE), Seg::Text(money(d.today_cost), text), Seg::Small("today".into(), dim)],
         "limits" => {
             let mut segs = vec![];
             for (p, ws) in &d.limits {
@@ -221,7 +223,7 @@ fn scan_loop(state: State) {
         if prices_checked.elapsed() > Duration::from_secs(6 * 3600) {
             prices_checked = Instant::now();
             let p = prices::Prices::load(settings.price_updates);
-            if p.updated != sc.prices().updated && !p.is_empty() {
+            if p.fingerprint != sc.prices().fingerprint && !p.is_empty() {
                 sc = Scanner::new(p);
                 first = true;
             }
@@ -237,7 +239,7 @@ fn scan_loop(state: State) {
                 && t.turn_end - t.turn_start >= settings.finish_min_s * 1000
             {
                 let secs = (t.turn_end - t.turn_start) / 1000;
-                notify(format!("{} ✓ fertig", NAMES[t.provider as usize]), format!("{} · nach {}:{:02}", t.project, secs / 60, secs % 60));
+                notify(format!("{} ✓ done", NAMES[t.provider as usize]), format!("{} · after {}:{:02}", t.project, secs / 60, secs % 60));
             }
         }
         if was_working.len() > 2 * sc.turns.len() + 64 {
@@ -269,9 +271,10 @@ fn scan_loop(state: State) {
         let claude = state.lock().unwrap().claude_limits.clone();
         let codex = sc.codex_limits.clone();
         let codex_windows: Vec<LimitWindow> = codex.windows.iter().filter(|w| w.resets_at.map_or(true, |r| r > now)).cloned().collect();
-        let limit_sets: [(Vec<LimitWindow>, String, Option<String>); 3] = [
+        let limit_sets: [(Vec<LimitWindow>, String, Option<String>); N] = [
             (claude.windows.clone(), capitalize(&claude.plan), claude.error.clone()),
             (codex_windows, capitalize(&codex.plan), None),
+            (vec![], String::new(), None),
             (vec![], String::new(), None),
         ];
         if settings.limit_alert {
@@ -279,7 +282,7 @@ fn scan_loop(state: State) {
                 for w in windows.iter().filter(|_| enabled[i]) {
                     let key = format!("{i}|{}|{}", w.label, w.resets_at.unwrap_or(0) / 3_600_000);
                     if w.used >= settings.limit_at && limit_alerted.insert(key) {
-                        notify(format!("{} ⚠ Limit", NAMES[i]), format!("{} bei {:.0} %", tag(w), w.used));
+                        notify(format!("{} ⚠ Limit", NAMES[i]), format!("{} at {:.0}%", tag(w), w.used));
                     }
                 }
             }
@@ -294,7 +297,7 @@ fn scan_loop(state: State) {
         let week_ago = (Local::now().date_naive() - chrono::Duration::days(6)).to_string();
         let used_recently =
             |i: usize| all.range(week_ago.clone()..).any(|(_, d)| d.iter().any(|((p, _, _), a)| stats::pid(p) == i && a.tokens() > 0));
-        let show: Vec<bool> = (0..3)
+        let show: Vec<bool> = (0..N)
             .map(|i| enabled[i] && (!limit_sets[i].0.is_empty() || used_recently(i) || live.iter().any(|t| t.provider as usize == i)))
             .collect();
 
@@ -302,14 +305,14 @@ fn scan_loop(state: State) {
         let today_cost: f64 = stats::day_cost(all.get(&today.to_string()), &enabled).iter().sum();
         if settings.budget > 0.0 && today_cost >= settings.budget && budget_alerted != Some(today) {
             budget_alerted = Some(today);
-            notify("Tagesbudget erreicht".into(), format!("API-Wert heute: ${today_cost:.2}"));
+            notify("Daily budget reached".into(), format!("API value today: ${today_cost:.2}"));
         }
 
         let pill_data = PillData {
             ready: true,
             live: live.iter().map(|t| (t.provider, t.turn_start, t.written, t.cost)).collect(),
-            limits: (0..3)
-                .filter(|&i| show[i] && i != OPENCODE as usize && !limit_sets[i].0.is_empty())
+            limits: (0..N)
+                .filter(|&i| show[i] && !limit_sets[i].0.is_empty())
                 .map(|i| (i as u8, limit_sets[i].0.clone()))
                 .collect(),
             today_cost,
@@ -317,13 +320,13 @@ fn scan_loop(state: State) {
 
         let snap = Snapshot {
             ready: true,
-            providers: [0, 1, 2].map(|i| {
+            providers: std::array::from_fn(|i| {
                 let (windows, plan, error) = &limit_sets[i];
                 Prov {
                     found: sc.found[i],
                     enabled: enabled[i],
                     show: show[i],
-                    reports_limits: i != OPENCODE as usize,
+                    reports_limits: i != OPENCODE as usize && i != ANTIGRAVITY as usize,
                     plan: plan.clone(),
                     error: error.clone(),
                     limits: windows.clone(),
@@ -491,7 +494,7 @@ impl App {
             }
             return;
         }
-        let Some(win) = Win::new(false, "Agent Pill – Einstellungen", 760.0, 860.0, None) else { return };
+        let Some(win) = Win::new(false, "Agent Pill – Settings", 760.0, 860.0, None) else { return };
         settings_view::style(&win.ctx);
         let s = self.state.lock().unwrap().settings.clone();
         let hwnd = win.hwnd;
@@ -553,7 +556,7 @@ impl App {
             Do::Panel(panel::Action::Quit) => quit(&self.state),
             Do::Panel(panel::Action::Close) | Do::ClosePanel => self.close_panel(),
             Do::Settings(settings_view::Action::Save(s)) => save_settings(&self.state, s),
-            Do::Settings(settings_view::Action::TestNote) => notify("Claude ✓ fertig".into(), "Testmeldung von Agent Pill".into()),
+            Do::Settings(settings_view::Action::TestNote) => notify("Claude ✓ done".into(), "Test notification from Agent Pill".into()),
             Do::Settings(settings_view::Action::OpenFolder(p)) => {
                 let _ = std::fs::create_dir_all(&p);
                 let _ = std::process::Command::new("explorer").arg(p).spawn();

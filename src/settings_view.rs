@@ -2,6 +2,7 @@
 
 use crate::host::{bold, reg, sb};
 use crate::look::*;
+use crate::usage::N;
 use crate::settings::{Card, Settings};
 use crate::stats::{Snapshot, PERIODS};
 use egui::{Align, Align2, Color32, CursorIcon, Layout, Margin, Pos2, Rect, Sense, Stroke, Ui, UiBuilder, Vec2};
@@ -25,8 +26,8 @@ const CTRL_LINE: Color32 = Color32::from_rgb(0x4a, 0x4a, 0x4e);
 const HR: Color32 = Color32::from_rgb(0x33, 0x33, 0x36);
 
 const CARD_NAMES: [(&str, &str); 7] = [
-    ("limits", "Limits"), ("spending", "Ausgaben"), ("now", "Jetzt"), ("trend", "Verlauf"),
-    ("models", "Modelle"), ("projects", "Projekte"), ("activity", "Aktivität"),
+    ("limits", "Limits"), ("spending", "Spending"), ("now", "Now"), ("trend", "Trend"),
+    ("models", "Models"), ("projects", "Projects"), ("activity", "Activity"),
 ];
 
 fn card_name(id: &str) -> &'static str {
@@ -196,7 +197,7 @@ fn hint(ui: &mut Ui, t: &str, center: bool) {
 
 fn ago(ms: i64) -> String {
     let m = ((now_ms() - ms) as f64 / 60000.0).round() as i64;
-    if m < 1 { "gerade eben".into() } else if m < 60 { format!("vor {m} min") } else { format!("vor {} h", (m as f64 / 60.0).round()) }
+    if m < 1 { "just now".into() } else if m < 60 { format!("{m} min ago") } else { format!("{} h ago", (m as f64 / 60.0).round()) }
 }
 
 impl SettingsView {
@@ -233,17 +234,17 @@ impl SettingsView {
         p.rect_filled(ai, 12.0, Color32::from_rgb(0xd5, 0x70, 0x4e));
         logo(&p, 0, Rect::from_center_size(ai.center(), Vec2::splat(24.0)), Some(Color32::WHITE));
         p.text(Pos2::new(ai.max.x + 14.0, r.min.y + 13.0), Align2::LEFT_CENTER, "AI Agents", bold(17.0), TEXT);
-        p.text(Pos2::new(ai.max.x + 14.0, r.min.y + 33.0), Align2::LEFT_CENTER, "Nutzung, Limits und Kosten von Claude Code, Codex und OpenCode.", reg(12.5), DIM);
+        p.text(Pos2::new(ai.max.x + 14.0, r.min.y + 33.0), Align2::LEFT_CENTER, "Usage, limits and costs of Claude Code, Codex, OpenCode and Antigravity.", reg(12.5), DIM);
         ui.add_space(18.0);
 
         egui::Frame::new().fill(GROUP).corner_radius(14).inner_margin(Margin { left: 16, right: 16, top: 14, bottom: 14 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(egui::RichText::new("Liest die Nutzung, die Claude Code, Codex und OpenCode auf diesem PC aufzeichnen, und die Planlimits über Claude Code. Prompts, Antworten und Dateien werden nie gespeichert, und Deine Nutzung verlässt den PC nicht.").font(reg(12.5)).color(Color32::from_rgb(0xb8, 0xb8, 0xbd)));
+            ui.label(egui::RichText::new("Reads the usage that Claude Code, Codex, OpenCode and the Antigravity CLI record on this PC, and the plan limits through Claude Code. Prompts, replies and files are never stored, and your usage does not leave the PC.").font(reg(12.5)).color(Color32::from_rgb(0xb8, 0xb8, 0xbd)));
             ui.add_space(6.0);
-            for i in 0..3 {
+            for i in 0..N {
                 let pr = &snap.providers[i];
-                let found = if !snap.ready { "…".to_string() } else if pr.found { "Auf diesem PC gefunden".into() } else { "Auf diesem PC nicht gefunden".into() };
-                let extra = if snap.ready && pr.enabled && !pr.show { " · ausgeblendet: keine Limits und diese Woche nicht genutzt" } else { "" };
+                let found = if !snap.ready { "…".to_string() } else if pr.found { "Found on this PC".into() } else { "Not found on this PC".into() };
+                let extra = if snap.ready && pr.enabled && !pr.show { " · hidden: no limits and not used this week" } else { "" };
                 let mut on = self.s.providers[i];
                 row(ui, Ico::Logo(i as u8), NAMES[i], &format!("{found}{extra}"), false, 50.0, |ui| {
                     if switch(ui, &mut on) {
@@ -253,106 +254,106 @@ impl SettingsView {
                 self.s.providers[i] = on;
             }
             hr(ui);
-            h2(ui, "Karten");
+            h2(ui, "Cards");
             ch |= self.island(ui, snap);
             hr(ui);
 
             let mut v = self.s.limits_as.clone();
-            row(ui, Ico::Kind("limits"), "Limits anzeigen als", "", false, 200.0, |ui| {
-                ch |= seg(ui, &mut v, &[("left", "Übrig"), ("used", "Verbraucht")]);
+            row(ui, Ico::Kind("limits"), "Show limits as", "", false, 200.0, |ui| {
+                ch |= seg(ui, &mut v, &[("left", "Left"), ("used", "Used")]);
             });
             self.s.limits_as = v;
             let mut v = self.s.limit_focus.clone();
-            row(ui, Ico::Kind("pill"), "Welches Limit", "Gilt für die Pille. Automatisch: das Limit, das beim aktuellen Tempo bis zum Reset knapp wird, sonst das 5h-Limit.", false, 170.0, |ui| {
-                ch |= select(ui, "focus", &mut v, &[("smart".to_string(), "Automatisch".into()), ("most".into(), "Meistgenutzt".into()), ("session".into(), "5h".into()), ("week".into(), "Woche".into())]);
+            row(ui, Ico::Kind("pill"), "Which limit", "For the pill. Automatic: the limit that gets tight before its reset at the current pace, else the 5-hour limit.", false, 170.0, |ui| {
+                ch |= select(ui, "focus", &mut v, &[("smart".to_string(), "Automatic".into()), ("most".into(), "Most used".into()), ("session".into(), "5h".into()), ("week".into(), "Week".into())]);
             });
             self.s.limit_focus = v;
             let mut v = self.s.period.clone();
-            row(ui, Ico::Kind("timer"), "Zeitraum", "Ausgaben, Verlauf, Modelle und Projekte", false, 170.0, |ui| {
+            row(ui, Ico::Kind("timer"), "Period", "Spending, trend, models and projects", false, 170.0, |ui| {
                 ch |= select(ui, "period", &mut v, &PERIODS.map(|(k, t)| (k.to_string(), t.to_string())));
             });
             self.s.period = v;
             hr(ui);
 
-            h2(ui, "Pille");
+            h2(ui, "Pill");
             let mut v = self.s.pill_pos.clone();
             row(ui, Ico::Kind("pill"), "Position", "", false, 170.0, |ui| {
-                ch |= select(ui, "pos", &mut v, &[("taskbar".to_string(), "Taskleiste".into()), ("top-left".into(), "Oben links".into()), ("top-center".into(), "Oben Mitte".into()), ("top-right".into(), "Oben rechts".into())]);
+                ch |= select(ui, "pos", &mut v, &[("taskbar".to_string(), "Taskbar".into()), ("top-left".into(), "Top left".into()), ("top-center".into(), "Top center".into()), ("top-right".into(), "Top right".into())]);
             });
             self.s.pill_pos = v;
             if self.s.pill_pos == "taskbar" {
                 let mut on = self.s.pill_when_hidden;
-                row(ui, Ico::Kind("idle"), "Auch bei ausgeblendeter Taskleiste", "Schwebt dann knapp über dem unteren Bildschirmrand", true, 50.0, |ui| ch |= switch(ui, &mut on));
+                row(ui, Ico::Kind("idle"), "Also when the taskbar is hidden", "Floats just above the bottom screen edge then", true, 50.0, |ui| ch |= switch(ui, &mut on));
                 self.s.pill_when_hidden = on;
             }
             hr(ui);
 
-            h2(ui, "Während ein Agent arbeitet");
+            h2(ui, "While an agent works");
             let mut on = self.s.pill_live;
-            row(ui, Ico::Kind("pulse"), "In der Pille zeigen", "", false, 50.0, |ui| ch |= switch(ui, &mut on));
+            row(ui, Ico::Kind("pulse"), "Show in the pill", "", false, 50.0, |ui| ch |= switch(ui, &mut on));
             self.s.pill_live = on;
             if self.s.pill_live {
                 let mut v = self.s.pill_readout.clone();
-                row(ui, Ico::Kind("pill"), "Anzeige", "", true, 200.0, |ui| {
-                    ch |= select(ui, "readout", &mut v, &[("time".to_string(), "Zeit".into()), ("tokens".into(), "Geschriebene Tokens".into()), ("limit".into(), "Limit".into()), ("cost".into(), "Kosten".into())]);
+                row(ui, Ico::Kind("pill"), "Readout", "", true, 200.0, |ui| {
+                    ch |= select(ui, "readout", &mut v, &[("time".to_string(), "Time".into()), ("tokens".into(), "Tokens written".into()), ("limit".into(), "Limit".into()), ("cost".into(), "Cost".into())]);
                 });
                 self.s.pill_readout = v;
             }
             let mut v = self.s.pill_idle.clone();
-            row(ui, Ico::Kind("idle"), "Wenn kein Agent arbeitet", "", false, 200.0, |ui| {
-                ch |= select(ui, "idle", &mut v, &[("limits".to_string(), "Limits".into()), ("spend".into(), "Ausgaben heute".into()), ("logo".into(), "Nur Logo".into())]);
+            row(ui, Ico::Kind("idle"), "When no agent works", "", false, 200.0, |ui| {
+                ch |= select(ui, "idle", &mut v, &[("limits".to_string(), "Limits".into()), ("spend".into(), "Spending today".into()), ("logo".into(), "Logo only".into())]);
             });
             self.s.pill_idle = v;
             hr(ui);
 
-            h2(ui, "Alarme");
+            h2(ui, "Alerts");
             let mut on = self.s.finish_alert;
-            row(ui, Ico::Kind("check"), "Wenn eine Aufgabe fertig ist", "", false, 50.0, |ui| ch |= switch(ui, &mut on));
+            row(ui, Ico::Kind("check"), "When a task is done", "", false, 50.0, |ui| ch |= switch(ui, &mut on));
             self.s.finish_alert = on;
             if self.s.finish_alert {
                 let mut v = self.s.finish_min_s;
-                row(ui, Ico::Kind("timer"), "Für Aufgaben länger als", "", true, 170.0, |ui| {
-                    ch |= select(ui, "fmin", &mut v, &[(0i64, "Jede Länge".to_string()), (30, "30 s".into()), (60, "1 min".into()), (120, "2 min".into()), (300, "5 min".into())]);
+                row(ui, Ico::Kind("timer"), "For tasks longer than", "", true, 170.0, |ui| {
+                    ch |= select(ui, "fmin", &mut v, &[(0i64, "Any length".to_string()), (30, "30 s".into()), (60, "1 min".into()), (120, "2 min".into()), (300, "5 min".into())]);
                 });
                 self.s.finish_min_s = v;
             }
-            row(ui, Ico::Kind("check"), "Testmeldung", "Zeigt, ob Windows die Meldungen anzeigt", true, 120.0, |ui| {
-                if button(ui, "Senden") {
+            row(ui, Ico::Kind("check"), "Test notification", "Shows whether Windows displays the notifications", true, 120.0, |ui| {
+                if button(ui, "Send") {
                     actions.push(Action::TestNote);
                 }
             });
             let mut on = self.s.limit_alert;
-            row(ui, Ico::Kind("warn"), "Nahe am Planlimit", "", false, 50.0, |ui| ch |= switch(ui, &mut on));
+            row(ui, Ico::Kind("warn"), "Near a plan limit", "", false, 50.0, |ui| ch |= switch(ui, &mut on));
             self.s.limit_alert = on;
             if self.s.limit_alert {
                 let mut v = self.s.limit_at;
-                row(ui, Ico::Kind("limits"), "Warnen bei", "", true, 170.0, |ui| {
-                    ch |= select(ui, "lat", &mut v, &[50.0, 75.0, 80.0, 90.0, 95.0].map(|x| (x, format!("{x:.0} % verbraucht"))));
+                row(ui, Ico::Kind("limits"), "Warn at", "", true, 170.0, |ui| {
+                    ch |= select(ui, "lat", &mut v, &[50.0, 75.0, 80.0, 90.0, 95.0].map(|x| (x, format!("{x:.0}% used"))));
                 });
                 self.s.limit_at = v;
             }
             let mut v = self.s.budget;
-            row(ui, Ico::Kind("spending"), "Tagesbudget API-Wert", "", false, 170.0, |ui| {
-                let mut opts = vec![(0.0, "Aus".to_string())];
+            row(ui, Ico::Kind("spending"), "Daily API value budget", "", false, 170.0, |ui| {
+                let mut opts = vec![(0.0, "Off".to_string())];
                 opts.extend([5.0, 10.0, 25.0, 50.0, 100.0, 250.0].map(|x: f64| (x, format!("${x:.0}"))));
                 ch |= select(ui, "budget", &mut v, &opts);
             });
             self.s.budget = v;
-            hint(ui, "Der API-Wert ist, was die gleiche Arbeit zu API-Listenpreisen kosten würde. Pläne kosten stattdessen einen festen Preis.", false);
+            hint(ui, "The API value is what the same work would cost at API list prices. Plans charge a fixed price instead.", false);
             hr(ui);
 
             let mut on = self.s.price_updates;
-            let mut sub = "Lädt einmal am Tag die öffentliche Preisliste von GitHub, damit neue Modelle einen API-Wert bekommen. Über Deine Nutzung wird nichts gesendet.".to_string();
+            let mut sub = "Downloads the public model prices from OpenRouter once a day, so new models get an API value. Nothing about your usage is sent.".to_string();
             if !snap.prices_updated.is_empty() {
-                sub += &format!(" Preisliste vom {}.", snap.prices_updated);
+                sub += &format!(" Price list of {}.", snap.prices_updated);
             }
-            row(ui, Ico::Kind("sync"), "Preise aktuell halten", &sub, false, 50.0, |ui| ch |= switch(ui, &mut on));
+            row(ui, Ico::Kind("sync"), "Keep prices up to date", &sub, false, 50.0, |ui| ch |= switch(ui, &mut on));
             self.s.price_updates = on;
             hr(ui);
 
-            h2(ui, "Verlauf speichern");
+            h2(ui, "Save history");
             ui.add_space(-8.0);
-            hint(ui, "Alle 10 Minuten und beim Beenden landen die Tageswerte in einer Datei pro Gerät. So bleibt «Gesamt» erhalten, auch wenn Claude Code alte Logs löscht. Liegt der Ordner in iCloud Drive oder OneDrive, zählen die Dateien Deiner anderen Geräte bei den Summen mit. Jedes Gerät schreibt nur seine eigene Datei.", false);
+            hint(ui, "Every 10 minutes and on quit, the daily totals go to one file per device. So \"All time\" stays complete after Claude Code deletes old logs. If the folder is in iCloud Drive or OneDrive, the files of your other devices count in the totals. Each device writes only its own file.", false);
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 let (ir, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
@@ -368,10 +369,10 @@ impl SettingsView {
                 if !te.has_focus() && self.dir.trim() == self.s.history_dir.trim() {
                     self.dir = self.s.history_dir.clone();
                 }
-                if button(ui, "Öffnen") {
+                if button(ui, "Open") {
                     actions.push(Action::OpenFolder(self.dir.trim().to_string()));
                 }
-                if button(ui, "Jetzt speichern") {
+                if button(ui, "Save now") {
                     actions.push(Action::SaveHistory);
                 }
             });
@@ -379,9 +380,9 @@ impl SettingsView {
             let status = if let Some(e) = &h.error {
                 format!("⚠ {e}")
             } else if snap.ready {
-                let mut t = format!("Gespeichert{} als history-{}.json", h.saved_at.as_ref().map(|s| format!(" um {s}")).unwrap_or_default(), h.device);
+                let mut t = format!("Saved{} as history-{}.json", h.saved_at.as_ref().map(|s| format!(" at {s}")).unwrap_or_default(), h.device);
                 if !h.devices.is_empty() {
-                    t += &format!(" · weitere Geräte im Ordner: {}", h.devices.join(", "));
+                    t += &format!(" · other devices in the folder: {}", h.devices.join(", "));
                 }
                 t
             } else {
@@ -390,15 +391,15 @@ impl SettingsView {
             hint(ui, &status, false);
             hr(ui);
 
-            h2(ui, "Claude-Planlimits");
+            h2(ui, "Claude plan limits");
             let (mark, t, col) = if !snap.ready {
                 ("", "…".to_string(), TEXT)
             } else if let Some(e) = &snap.claude_error {
                 ("⚠", e.clone(), WARN)
             } else if snap.claude_observed > 0 {
-                ("✓", format!("Über Claude Code gelesen, {}", ago(snap.claude_observed)), BLUE)
+                ("✓", format!("Read through Claude Code, {}", ago(snap.claude_observed)), BLUE)
             } else {
-                ("", "Wird gelesen…".into(), TEXT)
+                ("", "Reading…".into(), TEXT)
             };
             ui.horizontal_wrapped(|ui| {
                 if !mark.is_empty() {
@@ -406,7 +407,7 @@ impl SettingsView {
                 }
                 ui.label(egui::RichText::new(t).font(reg(13.0)));
             });
-            hint(ui, "Claude Code prüft die Limits Deines Kontos mit seiner eigenen Anmeldung, auch die Nutzung auf anderen Geräten. Es wird kein Prompt gesendet.", false);
+            hint(ui, "Claude Code checks the limits of your account with its own sign-in, including usage on other devices. No prompt is sent.", false);
         });
         ch
     }
@@ -423,7 +424,7 @@ impl SettingsView {
         let mut list: Vec<T> = vec![];
         for c in self.s.cards.iter().filter(|c| c.on) {
             if c.id == "limits" {
-                let shown: Vec<u8> = (0..3u8).filter(|&i| snap.providers[i as usize].show && snap.providers[i as usize].reports_limits).collect();
+                let shown: Vec<u8> = (0..N as u8).filter(|&i| snap.providers[i as usize].show && snap.providers[i as usize].reports_limits).collect();
                 if shown.is_empty() {
                     list.push(T { id: c.id.clone(), half: true, provider: None });
                 }
@@ -469,7 +470,7 @@ impl SettingsView {
         p.rect_stroke(island, 22.0, Stroke::new(1.0, Color32::from_rgb(0x2a, 0x2a, 0x2c)), egui::StrokeKind::Inside);
         p.text(Pos2::new(x0 + 16.0, top + 12.0 + 11.0), Align2::LEFT_CENTER, "AI Agents", bold(15.0), TEXT);
         if list.is_empty() {
-            p.text(Pos2::new(island.center().x, top + 12.0 + 31.0 + 12.0), Align2::CENTER_CENTER, "Keine Karte gewählt.", reg(12.0), DIM);
+            p.text(Pos2::new(island.center().x, top + 12.0 + 31.0 + 12.0), Align2::CENTER_CENTER, "No card selected.", reg(12.0), DIM);
         }
 
         let pointer = ui.ctx().input(|i| i.pointer.hover_pos());
@@ -579,7 +580,7 @@ impl SettingsView {
                 ui.add_space(6.0);
             }
         }
-        hint(ui, "So sieht das Panel aus. Karten ziehen, um sie zu verschieben, ✕ blendet eine aus, + holt sie zurück. Halbe Karten stehen paarweise nebeneinander, eine allein nimmt die ganze Breite.", true);
+        hint(ui, "This is how the panel looks. Drag cards to move them, ✕ hides one, + brings it back. Half cards stand side by side in pairs; one alone takes the full width.", true);
         changed
     }
 }

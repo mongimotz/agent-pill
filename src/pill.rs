@@ -3,16 +3,17 @@
 
 use ab_glyph::{point, Font, FontVec, PxScale, ScaleFont};
 use std::sync::OnceLock;
-use tiny_skia::{FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
+use tiny_skia::{FillRule, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
 
 pub const CLAUDE_RGB: [u8; 3] = [0xd9, 0x77, 0x57];
 pub const CODEX_RGB: [u8; 3] = [0x7f, 0x8c, 0xff];
 pub const OPENCODE_RGB: [u8; 3] = [0x3f, 0xb6, 0xa8];
+pub const ANTIGRAVITY_RGB: [u8; 3] = [0xd0, 0x7c, 0xe0];
 pub const TEXT_RGB: [u8; 3] = [0xf2, 0xf2, 0xf3];
 pub const DIM_RGB: [u8; 3] = [0x8e, 0x8e, 0x93];
 
 pub fn provider_rgb(p: u8) -> [u8; 3] {
-    [CLAUDE_RGB, CODEX_RGB, OPENCODE_RGB][p as usize % 3]
+    [CLAUDE_RGB, CODEX_RGB, OPENCODE_RGB, ANTIGRAVITY_RGB][p as usize % 4]
 }
 
 /// One piece of the pill's content.
@@ -80,48 +81,7 @@ fn rounded(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
 
 /// Draws a logo from its 24-unit design box.
 fn draw_logo(pm: &mut Pixmap, p: u8, x: f32, cy: f32, size: f32) {
-    let t = Transform::from_scale(size / 24.0, size / 24.0).post_translate(x, cy - size / 2.0);
-    let col = paint(provider_rgb(p), 255);
-    let stroke = Stroke { width: 2.2, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() };
-    let poly = |pts: &[(f32, f32)], close: bool| {
-        let mut pb = PathBuilder::new();
-        pb.move_to(pts[0].0, pts[0].1);
-        for &(a, b) in &pts[1..] {
-            pb.line_to(a, b);
-        }
-        if close {
-            pb.close();
-        }
-        pb.finish()
-    };
-    match p {
-        0 => {
-            let star = [
-                (12.0, 1.5), (13.9, 8.6), (20.8, 6.0), (15.9, 11.6), (20.8, 17.2), (13.9, 14.6),
-                (12.0, 22.5), (10.1, 15.4), (3.2, 18.0), (8.1, 12.4), (3.2, 6.8), (10.1, 9.4),
-            ];
-            if let Some(path) = poly(&star, true) {
-                pm.fill_path(&path, &col, FillRule::Winding, t, None);
-            }
-        }
-        1 => {
-            for pts in [&[(8.0, 7.0), (3.0, 12.0), (8.0, 17.0)][..], &[(16.0, 7.0), (21.0, 12.0), (16.0, 17.0)], &[(13.5, 4.5), (10.5, 19.5)]] {
-                if let Some(path) = poly(pts, false) {
-                    pm.stroke_path(&path, &col, &stroke, t, None);
-                }
-            }
-        }
-        _ => {
-            if let Some(path) = rounded(3.0, 4.0, 18.0, 16.0, 3.0) {
-                pm.stroke_path(&path, &col, &stroke, t, None);
-            }
-            for pts in [&[(7.5, 10.0), (10.5, 12.5), (7.5, 15.0)][..], &[(13.0, 15.0), (17.0, 15.0)]] {
-                if let Some(path) = poly(pts, false) {
-                    pm.stroke_path(&path, &col, &stroke, t, None);
-                }
-            }
-        }
-    }
+    crate::logos::fill(pm, p, x, cy - size / 2.0, size, &paint(provider_rgb(p), 255));
 }
 
 /// Scale for a CSS-like font size: ab_glyph measures ascent to descent, CSS the em square.

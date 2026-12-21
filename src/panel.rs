@@ -4,6 +4,7 @@
 
 use crate::host::{bold, reg, sb};
 use crate::look::*;
+use crate::usage::N;
 use crate::settings::Settings;
 use crate::stats::{Snapshot, PERIODS};
 use chrono::Datelike;
@@ -14,7 +15,7 @@ pub const WIDTH: f32 = 540.0;
 const PAD: f32 = 17.0; // border + padding
 const GAP: f32 = 10.0;
 const HEAD_H: f32 = 41.0;
-const MON_DE: [&str; 12] = ["Jan.", "Feb.", "März", "Apr.", "Mai", "Juni", "Juli", "Aug.", "Sept.", "Okt.", "Nov.", "Dez."];
+const MON_EN: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 pub enum Action {
     Period(String),
@@ -98,7 +99,7 @@ impl PanelView {
         for card in c.s.cards.iter().filter(|k| k.on) {
             match card.id.as_str() {
                 "limits" => {
-                    for i in 0..3u8 {
+                    for i in 0..N as u8 {
                         let p = &c.snap.providers[i as usize];
                         if p.show && p.reports_limits {
                             out.push(Tile::Limit(i));
@@ -125,7 +126,7 @@ impl PanelView {
                 if n > 0.0 {
                     n * 29.0 + (n - 1.0) * 9.0
                 } else {
-                    let msg = pr.error.clone().unwrap_or_else(|| "Limits erscheinen nach der nächsten Antwort".into());
+                    let msg = pr.error.clone().unwrap_or_else(|| "Limits appear after the next reply".into());
                     wrapped_height(p, &msg, reg(12.0), w - 28.0)
                 }
             }
@@ -219,7 +220,7 @@ impl PanelView {
         // cards
         let mut y = top + HEAD_H;
         if rows.is_empty() {
-            text(&p, Pos2::new(WIDTH / 2.0, y + 30.0), Align2::CENTER_CENTER, "Wähle in den Einstellungen, was hier steht.", reg(13.0), DIM);
+            text(&p, Pos2::new(WIDTH / 2.0, y + 30.0), Align2::CENTER_CENTER, "Choose in Settings what shows here.", reg(13.0), DIM);
         }
         for (row, h) in &rows {
             let mut x = PAD;
@@ -237,21 +238,21 @@ impl PanelView {
         if snap.prices_missing {
             let r = Rect::from_min_size(Pos2::new(PAD, y), Vec2::new(inner_w, 40.0));
             p.rect_filled(r, 16.0, CARD);
-            text(&p, Pos2::new(r.min.x + 14.0, r.center().y), Align2::LEFT_CENTER, "Preisliste nicht geladen: Kosten fehlen.", reg(12.0), DIM);
+            text(&p, Pos2::new(r.min.x + 14.0, r.center().y), Align2::LEFT_CENTER, "Price list not loaded: costs are missing.", reg(12.0), DIM);
         }
 
         // menu
         let mut menu_click_used = false;
         if self.menu {
             let items: Vec<(Option<&str>, String, bool)> = {
-                let mut v = vec![(None, "Zeitraum".to_string(), false)];
+                let mut v = vec![(None, "Period".to_string(), false)];
                 for (k, label) in PERIODS {
                     v.push((Some(k), label.to_string(), s.period == k));
                 }
                 v.push((Some("-"), String::new(), false));
-                v.push((Some("settings"), "Einstellungen…".into(), false));
-                v.push((Some("save"), "Verlauf jetzt speichern".into(), false));
-                v.push((Some("quit"), "Beenden".into(), false));
+                v.push((Some("settings"), "Settings…".into(), false));
+                v.push((Some("save"), "Save history now".into(), false));
+                v.push((Some("quit"), "Quit".into(), false));
                 v
             };
             let mw = 180.0;
@@ -336,7 +337,7 @@ impl PanelView {
                     p.galley(Pos2::new(br.min.x + 7.0, br.min.y + 1.0), g, color);
                 }
                 if pr.limits.is_empty() {
-                    let msg = pr.error.clone().unwrap_or_else(|| "Limits erscheinen nach der nächsten Antwort".into());
+                    let msg = pr.error.clone().unwrap_or_else(|| "Limits appear after the next reply".into());
                     let g = p.layout(msg, reg(12.0), DIM, x1 - x0);
                     p.galley(Pos2::new(x0, body), g, DIM);
                     return;
@@ -355,7 +356,7 @@ impl PanelView {
                     }
                     let pct = shown_pct(w, c.s);
                     let warn = w.used >= c.s.limit_at;
-                    let label = format!("{}{:.0}%{}", if warn { "⚠ " } else { "" }, pct, if left { " übrig" } else { "" });
+                    let label = format!("{}{:.0}%{}", if warn { "⚠ " } else { "" }, pct, if left { " left" } else { "" });
                     text(p, Pos2::new(x1, ly), Align2::RIGHT_CENTER, label, sb(12.5), if warn { WARN } else { TEXT });
                     let bar = Rect::from_min_size(Pos2::new(x0, y + 22.0), Vec2::new(x1 - x0, 7.0));
                     p.rect_filled(bar, 4.0, TRACK);
@@ -376,15 +377,15 @@ impl PanelView {
                 }
             }
             Tile::Spend => {
-                let cy = card_head(p, r, "Ausgaben", |ir| icon(p, "spending", ir, DIM));
+                let cy = card_head(p, r, "Spending", |ir| icon(p, "spending", ir, DIM));
                 right_label(p, r, cy, period_label);
                 let big = text(p, Pos2::new(x0, body), Align2::LEFT_TOP, money(per.cost), bold(26.0), TEXT);
-                text(p, Pos2::new(big.max.x + 6.0, big.max.y - 9.0), Align2::LEFT_BOTTOM, "API-Wert", reg(12.0), DIM);
+                text(p, Pos2::new(big.max.x + 6.0, big.max.y - 9.0), Align2::LEFT_BOTTOM, "API value", reg(12.0), DIM);
                 let sy = body + 35.0 + 10.0;
                 let sum: f64 = per.by.iter().sum();
                 let w = x1 - x0;
                 if sum > 0.0 {
-                    let parts: Vec<usize> = (0..3).filter(|&k| per.by[k] > 0.0).collect();
+                    let parts: Vec<usize> = (0..N).filter(|&k| per.by[k] > 0.0).collect();
                     let gaps = 3.0 * parts.len().saturating_sub(1) as f32;
                     let mut sx = x0;
                     for k in parts {
@@ -397,10 +398,10 @@ impl PanelView {
                 } else {
                     p.rect_filled(Rect::from_min_size(Pos2::new(x0, sy), Vec2::new(w, 5.0)), 3.0, TRACK);
                 }
-                text(p, Pos2::new(x0, sy + 5.0 + 9.0), Align2::LEFT_TOP, format!("{} Tokens · {:.0}% aus Cache", tokens(per.tokens), per.cache_pct), reg(12.5), DIM);
+                text(p, Pos2::new(x0, sy + 5.0 + 9.0), Align2::LEFT_TOP, format!("{} tokens · {:.0}% from cache", tokens(per.tokens), per.cache_pct), reg(12.5), DIM);
             }
             Tile::Now => {
-                let cy = card_head(p, r, "Jetzt", |ir| icon(p, "now", ir, DIM));
+                let cy = card_head(p, r, "Now", |ir| icon(p, "now", ir, DIM));
                 if let Some(l) = c.snap.live.first() {
                     p.circle_filled(Pos2::new(x1 - 3.5, cy), 3.5, PROVIDER[l.provider as usize]);
                 }
@@ -412,27 +413,27 @@ impl PanelView {
                         let t = text(p, Pos2::new(x1, ly), Align2::RIGHT_CENTER, clock(c.now - l.started), sb(13.0), PROVIDER[l.provider as usize]);
                         let name = if l.project.is_empty() { "—" } else { &l.project };
                         fit(p, Pos2::new(x0 + 21.0, ly - 9.0), name, sb(13.0), TEXT, t.min.x - x0 - 30.0);
-                        let sub = format!("{} · {} geschrieben · {}", l.model, tokens(l.written), money(l.cost));
+                        let sub = format!("{} · {} written · {}", l.model, tokens(l.written), money(l.cost));
                         fit(p, Pos2::new(x0 + 21.0, y + 21.0), &sub, reg(12.0), DIM, x1 - x0 - 21.0);
                         y += 37.0 + 9.0;
                     }
                 } else {
-                    let shown: Vec<usize> = (0..3).filter(|&k| c.snap.providers[k].show).collect();
+                    let shown: Vec<usize> = (0..N).filter(|&k| c.snap.providers[k].show).collect();
                     if shown.is_empty() {
-                        text(p, Pos2::new(x0, y), Align2::LEFT_TOP, "Keine Session läuft.", reg(12.5), DIM);
+                        text(p, Pos2::new(x0, y), Align2::LEFT_TOP, "No session running.", reg(12.5), DIM);
                     }
                     for k in shown {
                         let ly = y + 9.0;
                         logo(p, k as u8, icon_rect(x0, ly, 14.0), None);
                         text(p, Pos2::new(x0 + 21.0, ly), Align2::LEFT_CENTER, NAMES[k], sb(13.0), TEXT);
-                        text(p, Pos2::new(x1, ly), Align2::RIGHT_CENTER, "Bereit", reg(12.5), DIM);
+                        text(p, Pos2::new(x1, ly), Align2::RIGHT_CENTER, "Ready", reg(12.5), DIM);
                         y += 18.0 + 9.0;
                     }
                 }
             }
             Tile::Trend => {
                 let tr = &per.trend;
-                let cy = card_head(p, r, "Verlauf", |ir| icon(p, "trend", ir, DIM));
+                let cy = card_head(p, r, "Trend", |ir| icon(p, "trend", ir, DIM));
                 let area = Rect::from_min_max(Pos2::new(x0, body + 4.0), Pos2::new(x1, body + 92.0));
                 let n = tr.bars.len().max(1);
                 let gap = if n > 24 { 2.0 } else { 4.0 };
@@ -444,7 +445,7 @@ impl PanelView {
                     let bx = area.min.x + k as f32 * (bw + gap);
                     p.rect_filled(Rect::from_min_size(Pos2::new(bx, area.max.y - 2.0), Vec2::new(bw, 2.0)), 1.0, TRACK);
                     let mut by = area.max.y;
-                    let segs: Vec<usize> = (0..3).filter(|&j| h[j] > 0.0).collect();
+                    let segs: Vec<usize> = (0..N).filter(|&j| h[j] > 0.0).collect();
                     for (si, j) in segs.iter().enumerate() {
                         let sh = (h[*j] / max) as f32 * area.height();
                         let mut col = PROVIDER[*j];
@@ -474,11 +475,11 @@ impl PanelView {
                 }
             }
             Tile::Models | Tile::Projects => {
-                let (title, ic, items) = if t == Tile::Models { ("Modelle", "models", &per.models) } else { ("Projekte", "projects", &per.projects) };
+                let (title, ic, items) = if t == Tile::Models { ("Models", "models", &per.models) } else { ("Projects", "projects", &per.projects) };
                 let cy = card_head(p, r, title, |ir| icon(p, ic, ir, DIM));
                 right_label(p, r, cy, period_label);
                 if items.is_empty() {
-                    text(p, Pos2::new(x0, body), Align2::LEFT_TOP, "Nichts in diesem Zeitraum.", reg(12.5), DIM);
+                    text(p, Pos2::new(x0, body), Align2::LEFT_TOP, "Nothing in this period.", reg(12.5), DIM);
                     return;
                 }
                 let max = items.iter().map(|i| i.cost).fold(0.01, f64::max);
@@ -497,11 +498,11 @@ impl PanelView {
             }
             Tile::Activity => {
                 let a = &c.snap.activity;
-                let cy = card_head(p, r, "Aktivität", |ir| icon(p, "activity", ir, DIM));
+                let cy = card_head(p, r, "Activity", |ir| icon(p, "activity", ir, DIM));
                 if a.streak > 0 {
                     let sr = right_label(p, r, cy, "");
                     let st = text(p, Pos2::new(sr.max.x, cy), Align2::RIGHT_CENTER, format!("🔥 {}", a.streak), reg(12.0), WARN);
-                    hover_tip(ui, "streak", st, "Tage in Folge", tips);
+                    hover_tip(ui, "streak", st, "Days in a row", tips);
                 }
                 let max = a.days.iter().cloned().fold(0.01, f64::max);
                 let pad = a.first_day.weekday().num_days_from_monday() as usize;
@@ -519,19 +520,19 @@ impl PanelView {
                         p.rect_stroke(cr, 2.5, Stroke::new(1.0, Color32::from_rgb(0xbb, 0xbb, 0xbb)), egui::StrokeKind::Outside);
                     }
                     let d = a.first_day + chrono::Duration::days(k as i64);
-                    hover_tip(ui, ("heat", k), cr, format!("{} · {}", d.format("%d.%m.%Y"), money(*cost)), tips);
+                    hover_tip(ui, ("heat", k), cr, format!("{} · {}", d.format("%b %-d, %Y"), money(*cost)), tips);
                 }
                 let ix = x0 + 13.0 * 13.0 + 18.0;
                 let big = text(p, Pos2::new(ix, body), Align2::LEFT_TOP, money(a.total), bold(26.0), TEXT);
-                text(p, Pos2::new(ix, big.max.y), Align2::LEFT_TOP, "13 Wochen", reg(12.5), DIM);
+                text(p, Pos2::new(ix, big.max.y), Align2::LEFT_TOP, "13 weeks", reg(12.5), DIM);
                 let mut ky = big.max.y + 16.0 + 10.0;
                 let busiest = if a.busiest_cost > 0.0 {
-                    format!("{}. {} · {}", a.busiest_day.day(), MON_DE[a.busiest_day.month0() as usize], money(a.busiest_cost))
+                    format!("{} {} · {}", MON_EN[a.busiest_day.month0() as usize], a.busiest_day.day(), money(a.busiest_cost))
                 } else {
                     "—".into()
                 };
-                let since = a.since.map(|d| format!("Gesamt seit {}. {} {}", d.day(), MON_DE[d.month0() as usize], d.year())).unwrap_or_else(|| "Gesamt".into());
-                for (k, v) in [("Aktive Tage".to_string(), a.active_days.to_string()), ("Stärkster Tag".into(), busiest), (since, money(a.all_total))] {
+                let since = a.since.map(|d| format!("Total since {} {}, {}", MON_EN[d.month0() as usize], d.day(), d.year())).unwrap_or_else(|| "Total".into());
+                for (k, v) in [("Active days".to_string(), a.active_days.to_string()), ("Busiest day".into(), busiest), (since, money(a.all_total))] {
                     ky += 4.0;
                     text(p, Pos2::new(ix, ky), Align2::LEFT_TOP, k, reg(12.5), DIM);
                     text(p, Pos2::new(x1, ky), Align2::RIGHT_TOP, v, reg(12.5), TEXT);

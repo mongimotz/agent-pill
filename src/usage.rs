@@ -17,7 +17,10 @@ use std::path::{Path, PathBuf};
 pub const CLAUDE: u8 = 0;
 pub const CODEX: u8 = 1;
 pub const OPENCODE: u8 = 2;
-pub const PROVIDER_IDS: [&str; 3] = ["claude", "codex", "opencode"];
+pub const ANTIGRAVITY: u8 = 3;
+/// Number of providers.
+pub const N: usize = 4;
+pub const PROVIDER_IDS: [&str; N] = ["claude", "codex", "opencode", "antigravity"];
 
 /// Days in the activity grid: 13 weeks.
 pub const HISTORY_DAYS: i64 = 91;
@@ -41,7 +44,7 @@ impl Tokens {
         self.input + self.output + self.cache_read + self.cache_write + self.cache_write_long
     }
     /// Tokens the model wrote: output and cache writes.
-    fn written(&self) -> u64 {
+    pub fn written(&self) -> u64 {
         self.output + self.cache_write + self.cache_write_long
     }
 }
@@ -99,7 +102,7 @@ struct CodexFile {
 #[derive(Default)]
 pub struct Totals {
     pub days: Days,
-    pub hours: HashMap<String, [[f64; 3]; 24]>,
+    pub hours: HashMap<String, [[f64; N]; 24]>,
 }
 
 impl Totals {
@@ -111,7 +114,7 @@ impl Totals {
         apply(&mut a.cache_read, tok.cache_read);
         apply(&mut a.cache_write, tok.cache_write + tok.cache_write_long);
         a.cost += cost * sign as f64;
-        self.hours.entry(day.to_string()).or_insert([[0.0; 3]; 24])[hour][provider as usize] += cost * sign as f64;
+        self.hours.entry(day.to_string()).or_insert([[0.0; N]; 24])[hour][provider as usize] += cost * sign as f64;
     }
 }
 
@@ -131,7 +134,11 @@ pub struct Scanner {
     opencode_stamp: Option<std::time::SystemTime>,
     opencode: Totals,
     opencode_turns: Vec<Turn>,
-    pub found: [bool; 3],
+    /// agy conversation file -> change stamp and contents
+    agy_convs: HashMap<PathBuf, (Option<std::time::SystemTime>, crate::agy::Conv)>,
+    agy: Totals,
+    agy_turns: Vec<Turn>,
+    pub found: [bool; N],
 }
 
 fn iso_ms(s: Option<&str>) -> i64 {
@@ -171,7 +178,10 @@ pub fn pretty_model(m: &str) -> String {
         let tail = it.next().map(|t| t.split('-').map(capitalize).collect::<Vec<_>>().join(" ")).unwrap_or_default();
         return format!("GPT-{ver} {tail}").trim().to_string();
     }
-    if m.is_empty() { "Unbekannt".into() } else { m.to_string() }
+    if let Some(rest) = m.strip_prefix("gemini-") {
+        return format!("Gemini {}", rest.split('-').map(capitalize).collect::<Vec<_>>().join(" "));
+    }
+    if m.is_empty() { "Unknown".into() } else { m.to_string() }
 }
 
 fn day_hour(ts: i64) -> Option<(String, usize)> {
@@ -182,6 +192,7 @@ fn day_hour(ts: i64) -> Option<(String, usize)> {
 fn price(prices: &mut Prices, model: &str, t: &Tokens) -> f64 {
     match prices.find(model) {
         Some(p) => {
+            let p = p.rates(t.input + t.cache_read + t.cache_write + t.cache_write_long);
             (t.input as f64 * p.input
                 + t.output as f64 * p.output
                 + t.cache_read as f64 * p.cache_read
@@ -263,7 +274,10 @@ impl Scanner {
             opencode_stamp: None,
             opencode: Totals::default(),
             opencode_turns: Vec::new(),
-            found: [false; 3],
+            agy_convs: HashMap::new(),
+            agy: Totals::default(),
+            agy_turns: Vec::new(),
+            found: [false; N],
         }
     }
 
@@ -277,6 +291,7 @@ impl Scanner {
         if let Err(e) = self.poll_opencode() {
             eprintln!("opencode: {e}");
         }
+        self.poll_agy();
         // forget finished sessions after a day
         let old = now_ms() - 86_400_000;
         self.turns.retain(|_, t| t.working || t.last_write > old);
@@ -287,7 +302,7 @@ impl Scanner {
     /// Daily totals from all logs.
     pub fn days(&self) -> Days {
         let mut out = self.totals.days.clone();
-        for (d, day) in &self.opencode.days {
+        for (d, day) in self.opencode.days.iter().chain(&self.agy.days) {
             let t: &mut Day = out.entry(d.clone()).or_default();
             for (k, a) in day {
                 t.entry(k.clone()).or_default().add(a);
@@ -297,12 +312,12 @@ impl Scanner {
     }
 
     /// Today's cost per hour and provider.
-    pub fn hours_today(&self) -> [[f64; 3]; 24] {
+    pub fn hours_today(&self) -> [[f64; N]; 24] {
         let today = Local::now().date_naive().to_string();
-        let mut h = self.totals.hours.get(&today).copied().unwrap_or([[0.0; 3]; 24]);
-        if let Some(o) = self.opencode.hours.get(&today) {
+        let mut h = self.totals.hours.get(&today).copied().unwrap_or([[0.0; N]; 24]);
+        for o in [&self.opencode, &self.agy].into_iter().filter_map(|t| t.hours.get(&today)) {
             for i in 0..24 {
-                for p in 0..3 {
+                for p in 0..N {
                     h[i][p] += o[i][p];
                 }
             }
@@ -311,7 +326,7 @@ impl Scanner {
     }
 
     pub fn all_turns(&self) -> impl Iterator<Item = &Turn> {
-        self.turns.values().chain(self.opencode_turns.iter())
+        self.turns.values().chain(self.opencode_turns.iter()).chain(self.agy_turns.iter())
     }
 
     /// Adds a response to the totals and to its session's running turn.
@@ -674,5 +689,84 @@ impl Scanner {
         self.opencode = totals;
         self.opencode_turns = turns;
         Ok(())
+    }
+
+    /// Antigravity CLI: re-reads a conversation file when it changed.
+    fn poll_agy(&mut self) {
+        let root = self.home.join(".gemini").join("antigravity-cli");
+        self.found[ANTIGRAVITY as usize] = root.exists();
+        let Ok(entries) = std::fs::read_dir(root.join("conversations")) else { return };
+        let stamp = |p: &Path| {
+            let m = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+            let wal = PathBuf::from(format!("{}-wal", p.display()));
+            m(p).max(m(&wal))
+        };
+        let mut changed = false;
+        let mut present = HashSet::new();
+        for e in entries.flatten() {
+            let path = e.path();
+            if path.extension().is_none_or(|x| x != "db") {
+                continue;
+            }
+            present.insert(path.clone());
+            let s = stamp(&path);
+            if self.agy_convs.get(&path).is_some_and(|(old, _)| *old == s) {
+                continue;
+            }
+            match crate::agy::read(&path) {
+                Ok(conv) => {
+                    self.agy_convs.insert(path, (s, conv));
+                    changed = true;
+                }
+                Err(e) => eprintln!("agy {}: {e}", path.display()),
+            }
+        }
+        let before = self.agy_convs.len();
+        self.agy_convs.retain(|p, _| present.contains(p));
+        changed |= self.agy_convs.len() != before;
+
+        let now = now_ms();
+        let convs = std::mem::take(&mut self.agy_convs);
+        if changed {
+            let mut totals = Totals::default();
+            let mut seen = HashSet::new();
+            for (_, conv) in convs.values() {
+                for g in &conv.gens {
+                    if !g.id.is_empty() && !seen.insert(g.id.as_str()) {
+                        continue; // the same response in a copied conversation
+                    }
+                    let Some((day, hour)) = day_hour(g.ts) else { continue };
+                    let cost = price(&mut self.prices, &g.model, &g.tok);
+                    let key = ("antigravity".to_string(), pretty_model(&g.model), conv.project.clone());
+                    totals.add(ANTIGRAVITY, &day, hour, &key, &g.tok, cost, 1);
+                }
+            }
+            self.agy = totals;
+        }
+        let mut turns = vec![];
+        for (path, (_, conv)) in &convs {
+            if now - conv.last_ts >= IDLE_TURN_MS || conv.user_ts == 0 {
+                continue;
+            }
+            let (mut written, mut cost) = (0, 0.0);
+            for g in conv.gens.iter().filter(|g| g.ts >= conv.user_ts) {
+                written += g.tok.written();
+                cost += price(&mut self.prices, &g.model, &g.tok);
+            }
+            turns.push(Turn {
+                provider: ANTIGRAVITY,
+                key: format!("agy:{}", path.display()),
+                project: conv.project.clone(),
+                model: conv.gens.last().map(|g| g.model.clone()).unwrap_or_default(),
+                working: conv.working,
+                turn_start: conv.user_ts,
+                turn_end: if conv.working { 0 } else { conv.last_ts },
+                last_write: conv.last_ts,
+                written,
+                cost,
+            });
+        }
+        self.agy_convs = convs;
+        self.agy_turns = turns;
     }
 }

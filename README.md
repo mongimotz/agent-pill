@@ -1,8 +1,14 @@
-<p align="center"><img src="docs/icon.png" width="96" alt="Agent Pill icon"></p>
+<p align="center"><img src="docs/take-the-agent-pill.jpg" width="560" alt="Meme: agent-pill or /usage"></p>
+
+<h3 align="center">Will you take the agent-pill?</h3>
 
 # Agent Pill
 
-A small pill for Windows that shows what your coding agents do. It is modelled on the AI Agents island of [Vorssaint](https://github.com/vorssaint/vorssaint-utils) for macOS.
+<img src="docs/icon.png" width="64" align="right" alt="Agent Pill icon">
+
+A small pill in the Windows taskbar that shows what your coding agents do. I was inspired by the Dynamic Island that [Vorssaint](https://github.com/vorssaint/vorssaint-utils) builds into the macOS notch, and wanted the same on Windows.
+
+It reads Claude Code, Codex, OpenCode and the Antigravity CLI (`agy`).
 
 - **Pill**: sits in the taskbar, left of the tray. If the taskbar auto-hides, the pill floats just above the bottom screen edge, so it is always visible. While an agent works, it shows the agent's logo and a timer. Otherwise it shows the session limit of each plan.
 - **Light**: one native Win32 program in Rust, no WebView or browser engine. Panel and settings are drawn with egui and exist only while open. Idle, the app uses about 11 MB of memory; with the panel open about 20 MB.
@@ -29,7 +35,8 @@ Everything is read locally. Prompts and replies are not stored.
 | Claude plan limits | Claude Code's control protocol (`get_usage`, the same data as `/usage`). No model request. |
 | Codex usage, sessions, limits | `~/.codex/sessions/**/*.jsonl` (`token_count` events) |
 | OpenCode usage, sessions | `~/.local/share/opencode/opencode.db` (read-only) |
-| API prices | Vorssaint's public price list on GitHub, downloaded once a day to `%LOCALAPPDATA%\agent-pill\` |
+| Antigravity CLI usage, sessions | `~/.gemini/antigravity-cli/conversations/*.db` (read-only). The format is not documented; the fields were worked out from real files. No limits. |
+| API prices | [OpenRouter's public model list](https://openrouter.ai/api/v1/models), downloaded once a day to `%LOCALAPPDATA%\agent-pill\`. A copy ships with the app (`scripts/update_prices.py`). Long-context rates and 1-hour cache writes are priced. |
 
 "API-Wert" is what the same tokens would cost at API list prices. Your plan charges a fixed price instead.
 
@@ -46,6 +53,6 @@ Install: `powershell -File scripts/install.ps1` builds the app, copies it to `%L
 
 ## Limits
 
-- Fast mode and long-context surcharges are not priced.
+- Fast mode is not priced. Models that OpenRouter does not list have no API value.
 - Codex shows limits only if its session logs contain `rate_limits`.
-- Antigravity, Ollama and GitHub Copilot are not read yet.
+- The Antigravity app (IDE), Ollama, Cursor and GitHub Copilot are not read yet.
