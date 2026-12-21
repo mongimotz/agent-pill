@@ -1,0 +1,80 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="stylesheet" href="common.css">
+<style>
+  html, body { height: 100%; }
+  body { display: flex; align-items: center; justify-content: flex-start; }
+  #pill {
+    height: 100%; display: inline-flex; align-items: center; gap: 10px;
+    padding: 0 12px; border-radius: 999px; background: #000;
+    border: 1px solid #2c2c2f; white-space: nowrap; font-size: 13px; font-weight: 600;
+    transition: background .15s;
+  }
+  #pill:hover { background: #121214; }
+  .item { display: inline-flex; align-items: center; gap: 6px; }
+  .sep { width: 1px; height: 12px; background: #3a3a3d; }
+  .dim { color: var(--dim); font-weight: 500; }
+  .tag { color: var(--dim); font-size: 11px; font-weight: 600; margin-left: -2px; }
+  .more { color: var(--dim); font-size: 11px; font-weight: 600; }
+  .pulse { animation: pulse 1.6s ease-in-out infinite; }
+  @keyframes pulse { 50% { opacity: .45; } }
+</style>
+</head>
+<body>
+<div id="pill"><span class="dim">…</span></div>
+<script src="common.js"></script>
+<script>
+const pill = document.getElementById("pill");
+let snap = null, last = "";
+
+function readout(t) {
+  const r = SETTINGS.pill_readout;
+  if (r === "tokens") return tokens(t.written);
+  if (r === "cost") return money(t.cost);
+  if (r === "limit") {
+    const w = focusedLimit(snap.providers.find((p) => p.id === t.provider), SETTINGS.limit_focus);
+    if (w) return Math.round(shownPct(w)) + "% " + limitTag(w);
+  }
+  return clock(Date.now() - t.started);
+}
+
+function render() {
+  if (!snap || !snap.providers || !SETTINGS) return;
+  let html, live = SETTINGS.pill_live && snap.live.length;
+  if (live) {
+    // while an agent works: logo + chosen reading
+    const t = snap.live[0];
+    html = `<span class="item">${logo(t.provider).replace('class="logo"', 'class="logo pulse"')}
+      <span id="read" class="num" style="color:${PROVIDERS[t.provider].color}"></span></span>`;
+    if (snap.live.length > 1) html += `<span class="more">+${snap.live.length - 1}</span>`;
+  } else if (SETTINGS.pill_idle === "spend") {
+    html = `<span class="item">${logo("claude")}<span class="num">${money(snap.periods.today.spend.cost)}</span><span class="dim">heute</span></span>`;
+  } else if (SETTINGS.pill_idle === "limits") {
+    const parts = snap.providers.filter((p) => p.show && p.limits.length).map((p) => {
+      const w = focusedLimit(p, SETTINGS.limit_focus);
+      const warn = w.used >= SETTINGS.limit_at ? "⚠ " : "";
+      return `<span class="item" title="${esc(p.name + " " + limitTip(w))}">${logo(p.id)}<span class="num">${warn}${Math.round(shownPct(w))}%</span><span class="tag">${limitTag(w)}</span></span>`;
+    });
+    html = parts.length ? parts.join('<span class="sep"></span>') : `<span class="item">${logo("claude")}</span>`;
+  } else {
+    html = `<span class="item">${logo("claude")}</span>`;
+  }
+  if (html !== last) { pill.innerHTML = html; last = html; }
+  const read = document.getElementById("read");
+  if (read && live) read.textContent = readout(snap.live[0]);
+}
+
+new ResizeObserver(() => invoke("set_pill_width", { width: Math.ceil(pill.getBoundingClientRect().width) + 2 }))
+  .observe(pill);
+pill.addEventListener("click", () => invoke("toggle_panel"));
+pill.addEventListener("contextmenu", (e) => { e.preventDefault(); invoke("open_settings"); });
+
+onSettings(() => { last = ""; render(); });
+listen("snapshot", (e) => { snap = e.payload; render(); });
+invoke("get_snapshot").then((s) => { if (s && s.providers) { snap = s; render(); } });
+setInterval(render, 1000);
+</script>
+</body>
+</html>
