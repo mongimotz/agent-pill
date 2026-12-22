@@ -59,7 +59,7 @@ pub struct Settings {
     pub provider_order: [u8; N],
     pub cards: Vec<Card>,
     pub limits_as: String,   // "used" | "left"
-    pub limit_focus: String, // "smart" | "most" | "session" | "week"
+    pub limit_focus: String, // "session" | "week" (legacy "smart"/"most" treated as "session")
     pub period: String,      // "today" | "week" | "month" | "all"
     pub pill_pos: String,       // "taskbar" | "top-left" | "top-center" | "top-right"
     pub pill_when_hidden: bool, // taskbar mode: show while the taskbar is auto-hidden
@@ -103,7 +103,7 @@ impl Default for Settings {
             provider_order: DEFAULT_PROVIDER_ORDER,
             cards: CARDS.iter().map(|id| Card { id: id.to_string(), on: true }).collect(),
             limits_as: "used".into(),
-            limit_focus: "smart".into(),
+            limit_focus: "session".into(),
             period: "today".into(),
             pill_pos: "taskbar".into(),
             pill_when_hidden: true,

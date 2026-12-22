@@ -83,6 +83,18 @@ fn capitalize(s: &str) -> String {
 
 // ---------------------------------------------------------------- pill content
 
+fn limit_gauge(provider: u8, ws: &[LimitWindow], s: &Settings, live: bool) -> Option<Seg> {
+    let (primary, secondary) = pill_windows(ws, &s.limit_focus)?;
+    Some(Seg::Gauge {
+        provider,
+        primary_pct: shown_pct(primary, s).round().clamp(0.0, 100.0) as u8,
+        primary_warn: primary.used >= s.limit_at,
+        secondary_pct: secondary.map(|w| shown_pct(w, s).round().clamp(0.0, 100.0) as u8),
+        secondary_warn: secondary.is_some_and(|w| w.used >= s.limit_at),
+        live,
+    })
+}
+
 fn pill_segments(s: &Settings, d: &PillData) -> Vec<Seg> {
     let now = now_ms();
     let (text, dim) = (pill::TEXT_RGB, pill::DIM_RGB);
@@ -92,17 +104,13 @@ fn pill_segments(s: &Settings, d: &PillData) -> Vec<Seg> {
     if s.pill_live && !d.live.is_empty() {
         let (p, started, written, cost) = d.live[0];
         let color = pill::provider_rgb(p);
-        let mut segs = vec![Seg::Logo(p)];
-        let limit = d.limits.iter().find(|(q, _)| *q == p).and_then(|(_, ws)| focused(ws, &s.limit_focus, s.limit_at, now));
-        match (s.pill_readout.as_str(), limit) {
-            ("tokens", _) => segs.push(Seg::Text(tokens(written), color)),
-            ("cost", _) => segs.push(Seg::Text(money(cost), color)),
-            ("limit", Some(w)) => {
-                segs.push(Seg::Text(format!("{:.0}%", shown_pct(w, s)), color));
-                segs.push(Seg::Small(tag(w).into(), dim));
-            }
-            _ => segs.push(Seg::Text(clock(now - started), color)),
-        }
+        let limit = d.limits.iter().find(|(q, _)| *q == p).and_then(|(_, ws)| limit_gauge(p, ws, s, true));
+        let mut segs = match (s.pill_readout.as_str(), limit) {
+            ("limit", Some(gauge)) => vec![gauge],
+            ("tokens", _) => vec![Seg::Logo(p), Seg::Text(tokens(written), color)],
+            ("cost", _) => vec![Seg::Logo(p), Seg::Text(money(cost), color)],
+            _ => vec![Seg::Logo(p), Seg::Text(clock(now - started), color)],
+        };
         if d.live.len() > 1 {
             segs.push(Seg::Small(format!("+{}", d.live.len() - 1), dim));
         }
@@ -113,14 +121,11 @@ fn pill_segments(s: &Settings, d: &PillData) -> Vec<Seg> {
         "limits" => {
             let mut segs = vec![];
             for (p, ws) in &d.limits {
-                let Some(w) = focused(ws, &s.limit_focus, s.limit_at, now) else { continue };
+                let Some(gauge) = limit_gauge(*p, ws, s, false) else { continue };
                 if !segs.is_empty() {
                     segs.push(Seg::Sep);
                 }
-                let warn = if w.used >= s.limit_at { "⚠ " } else { "" };
-                segs.push(Seg::Logo(*p));
-                segs.push(Seg::Text(format!("{warn}{:.0}%", shown_pct(w, s)), text));
-                segs.push(Seg::Small(tag(w).into(), dim));
+                segs.push(gauge);
             }
             if segs.is_empty() { vec![Seg::Logo(CLAUDE)] } else { segs }
         }

@@ -3,7 +3,7 @@
 
 use ab_glyph::{point, Font, FontVec, PxScale, ScaleFont};
 use std::sync::OnceLock;
-use tiny_skia::{FillRule, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
+use tiny_skia::{FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
 
 pub const CLAUDE_RGB: [u8; 3] = [0xd9, 0x77, 0x57];
 pub const CODEX_RGB: [u8; 3] = [0x7f, 0x8c, 0xff];
@@ -11,6 +11,8 @@ pub const OPENCODE_RGB: [u8; 3] = [0x3f, 0xb6, 0xa8];
 pub const ANTIGRAVITY_RGB: [u8; 3] = [0xd0, 0x7c, 0xe0];
 pub const TEXT_RGB: [u8; 3] = [0xf2, 0xf2, 0xf3];
 pub const DIM_RGB: [u8; 3] = [0x8e, 0x8e, 0x93];
+pub const WARN_RGB: [u8; 3] = [0xff, 0xb0, 0x20];
+pub const TRACK_RGB: [u8; 3] = [0x2a, 0x2a, 0x2d];
 
 pub fn provider_rgb(p: u8) -> [u8; 3] {
     [CLAUDE_RGB, CODEX_RGB, OPENCODE_RGB, ANTIGRAVITY_RGB][p as usize % 4]
@@ -22,6 +24,14 @@ pub enum Seg {
     Logo(u8),
     Text(String, [u8; 3]),
     Small(String, [u8; 3]),
+    Gauge {
+        provider: u8,
+        primary_pct: u8,
+        primary_warn: bool,
+        secondary_pct: Option<u8>,
+        secondary_warn: bool,
+        live: bool,
+    },
     Sep,
 }
 
@@ -84,6 +94,71 @@ fn draw_logo(pm: &mut Pixmap, p: u8, x: f32, cy: f32, size: f32) {
     crate::logos::fill(pm, p, x, cy - size / 2.0, size, &paint(provider_rgb(p), 255));
 }
 
+/// Draws a circular progress ring centred at `(cx, cy)` starting at 12 o'clock clockwise.
+fn draw_ring(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, sw: f32, pct: u8, rgb: [u8; 3]) {
+    let stroke = Stroke { width: sw, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() };
+    if let Some(track) = PathBuilder::from_circle(cx, cy, r) {
+        pm.stroke_path(&track, &paint(TRACK_RGB, 255), &stroke, Transform::identity(), None);
+    }
+    if pct == 0 {
+        return;
+    }
+    if pct >= 100 {
+        if let Some(full) = PathBuilder::from_circle(cx, cy, r) {
+            pm.stroke_path(&full, &paint(rgb, 255), &stroke, Transform::identity(), None);
+        }
+        return;
+    }
+    let sweep = std::f32::consts::TAU * (pct as f32 / 100.0);
+    let steps = ((sweep / 0.12).ceil() as usize).max(4);
+    let start = -std::f32::consts::FRAC_PI_2;
+    let mut pb = PathBuilder::new();
+    for i in 0..=steps {
+        let a = start + sweep * (i as f32 / steps as f32);
+        let (px, py) = (cx + r * a.cos(), cy + r * a.sin());
+        if i == 0 {
+            pb.move_to(px, py);
+        } else {
+            pb.line_to(px, py);
+        }
+    }
+    if let Some(arc) = pb.finish() {
+        pm.stroke_path(&arc, &paint(rgb, 255), &stroke, Transform::identity(), None);
+    }
+}
+
+/// Draws a crisp warning triangle (`⚠`) in its 24-unit design box, centred at `cy`.
+fn draw_warn(pm: &mut Pixmap, x: f32, cy: f32, size: f32) {
+    let y0 = cy - size / 2.0;
+    let pt = |u: f32, v: f32| (x + u / 24.0 * size, y0 + v / 24.0 * size);
+    let sw = (2.4 / 24.0 * size).max(1.0);
+    let stroke = Stroke { width: sw, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() };
+    let p = paint(WARN_RGB, 255);
+    let mut tri = PathBuilder::new();
+    let (ax, ay) = pt(12.0, 3.0);
+    let (bx, by) = pt(22.0, 21.0);
+    let (cx, cy_) = pt(2.0, 21.0);
+    tri.move_to(ax, ay);
+    tri.line_to(bx, by);
+    tri.line_to(cx, cy_);
+    tri.close();
+    if let Some(path) = tri.finish() {
+        pm.stroke_path(&path, &p, &stroke, Transform::identity(), None);
+    }
+    let mut stem = PathBuilder::new();
+    let (sx0, sy0) = pt(12.0, 9.5);
+    let (sx1, sy1) = pt(12.0, 14.5);
+    stem.move_to(sx0, sy0);
+    stem.line_to(sx1, sy1);
+    if let Some(path) = stem.finish() {
+        pm.stroke_path(&path, &p, &stroke, Transform::identity(), None);
+    }
+    let (dx, dy) = pt(12.0, 18.0);
+    if let Some(dot) = PathBuilder::from_circle(dx, dy, (1.35 / 24.0 * size).max(0.8)) {
+        pm.fill_path(&dot, &p, FillRule::Winding, Transform::identity(), None);
+    }
+}
+
 /// Scale for a CSS-like font size: ab_glyph measures ascent to descent, CSS the em square.
 fn em(font: &FontVec, px: f32) -> PxScale {
     let upem = font.units_per_em().unwrap_or(2048.0);
@@ -137,17 +212,18 @@ struct Metrics {
 /// Lays out the segments; draws them when a pixmap is given. Returns the width.
 fn layout(mut pm: Option<&mut Pixmap>, segs: &[Seg], m: &Metrics, h: f32) -> f32 {
     let cy = h / 2.0;
-    let baseline = |px: f32| {
+    let baseline = |px: f32, center_y: f32| {
         let main = &fonts().main;
         let sf = main.as_scaled(em(main, px));
-        cy + (sf.ascent() + sf.descent()) / 2.0
+        center_y + (sf.ascent() + sf.descent()) / 2.0
     };
-    let mut x = m.pad;
+    let mut x = if matches!(segs.first(), Some(Seg::Gauge { .. })) { 7.0 * m.s } else { m.pad };
     let mut prev: Option<&Seg> = None;
     for seg in segs {
         x += match (prev, seg) {
             (None, _) => 0.0,
             (Some(Seg::Logo(_)), _) => 6.0 * m.s,
+            (Some(Seg::Gauge { .. }), Seg::Sep) | (Some(Seg::Sep), Seg::Gauge { .. }) => 9.0 * m.s,
             (_, Seg::Sep) | (Some(Seg::Sep), _) => 10.0 * m.s,
             (Some(_), Seg::Small(..)) => 4.0 * m.s,
             _ => 8.0 * m.s,
@@ -159,16 +235,72 @@ fn layout(mut pm: Option<&mut Pixmap>, segs: &[Seg], m: &Metrics, h: f32) -> f32
                 }
                 x += m.logo;
             }
-            Seg::Text(t, c) => x += text(pm.as_deref_mut(), t, x, baseline(m.big), m.big, *c),
-            Seg::Small(t, c) => x += text(pm.as_deref_mut(), t, x, baseline(m.small), m.small, *c),
-            Seg::Sep => {
+            Seg::Text(t, c) => x += text(pm.as_deref_mut(), t, x, baseline(m.big, cy), m.big, *c),
+            Seg::Small(t, c) => x += text(pm.as_deref_mut(), t, x, baseline(m.small, cy), m.small, *c),
+            Seg::Gauge { provider, primary_pct, primary_warn, secondary_pct, secondary_warn, live } => {
+                let ring_box = 24.0 * m.s;
+                let ring_r = (10.5 * m.s).min((h - 6.0 * m.s) / 2.0).max(6.0 * m.s);
+                let ring_sw = (2.2 * m.s).max(1.4);
+                let prov_rgb = provider_rgb(*provider);
+                let ring_rgb = if *primary_warn { WARN_RGB } else { prov_rgb };
+                let cx = x + ring_box / 2.0;
                 if let Some(pm) = pm.as_deref_mut() {
-                    let r = tiny_skia::Rect::from_xywh(x, cy - 6.0 * m.s, m.s.max(1.0), 12.0 * m.s);
+                    draw_ring(pm, cx, cy, ring_r, ring_sw, *primary_pct, ring_rgb);
+                    let logo_sz = (ring_r * 1.12).min(11.5 * m.s);
+                    draw_logo(pm, *provider, cx - logo_sz / 2.0, cy, logo_sz);
+                }
+                x += ring_box + 5.0 * m.s;
+
+                let has_bar = secondary_pct.is_some();
+                let px = if has_bar { 12.0 * m.s } else { m.big };
+                let label = format!("{primary_pct}%");
+                let num_rgb = if *primary_warn {
+                    WARN_RGB
+                } else if *live {
+                    prov_rgb
+                } else {
+                    TEXT_RGB
+                };
+                let any_warn = *primary_warn || *secondary_warn;
+                let warn_sz = 10.5 * m.s;
+                let warn_w = if any_warn { warn_sz + 3.0 * m.s } else { 0.0 };
+                let num_w = text(None, &label, 0.0, 0.0, px, num_rgb);
+                let col_w = (warn_w + num_w).max(26.0 * m.s);
+                let text_cy = if has_bar { cy - 3.6 * m.s } else { cy };
+                let warn_cy = if has_bar { cy - 2.8 * m.s } else { cy };
+                if let Some(pm) = pm.as_deref_mut() {
+                    if any_warn {
+                        draw_warn(pm, x, warn_cy, warn_sz);
+                    }
+                    text(Some(pm), &label, x + warn_w, baseline(px, text_cy), px, num_rgb);
+                    if let Some(sec_pct) = *secondary_pct {
+                        let bar_h = (3.0 * m.s).max(2.0);
+                        let bar_y = (cy + 5.2 * m.s).min(h - bar_h - 4.0 * m.s);
+                        let r = bar_h / 2.0;
+                        if let Some(tr) = rounded(x, bar_y, col_w, bar_h, r) {
+                            pm.fill_path(&tr, &paint(TRACK_RGB, 255), FillRule::Winding, Transform::identity(), None);
+                        }
+                        if sec_pct > 0 {
+                            let fw = (col_w * sec_pct as f32 / 100.0).max(bar_h).min(col_w);
+                            let bar_rgb = if *secondary_warn { WARN_RGB } else { prov_rgb };
+                            let alpha = if *secondary_warn { 255 } else { 230 };
+                            if let Some(fl) = rounded(x, bar_y, fw, bar_h, r) {
+                                pm.fill_path(&fl, &paint(bar_rgb, alpha), FillRule::Winding, Transform::identity(), None);
+                            }
+                        }
+                    }
+                }
+                x += col_w;
+            }
+            Seg::Sep => {
+                let sw = m.s.round().max(1.0);
+                if let Some(pm) = pm.as_deref_mut() {
+                    let r = tiny_skia::Rect::from_xywh(x.round(), (cy - 6.0 * m.s).round(), sw, (12.0 * m.s).round());
                     if let Some(r) = r {
                         pm.fill_rect(r, &paint([0x3a, 0x3a, 0x3d], 255), Transform::identity(), None);
                     }
                 }
-                x += m.s.max(1.0);
+                x += sw;
             }
         }
         prev = Some(seg);
@@ -352,3 +484,29 @@ mod win {
 
 #[cfg(windows)]
 pub use win::create;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_gauge_segments_across_states() {
+        let segs = vec![
+            Seg::Gauge { provider: 3, primary_pct: 74, primary_warn: false, secondary_pct: Some(88), secondary_warn: false, live: false },
+            Seg::Sep,
+            Seg::Gauge { provider: 0, primary_pct: 100, primary_warn: false, secondary_pct: Some(40), secondary_warn: true, live: false },
+            Seg::Sep,
+            Seg::Gauge { provider: 1, primary_pct: 14, primary_warn: true, secondary_pct: Some(0), secondary_warn: false, live: false },
+            Seg::Sep,
+            Seg::Gauge { provider: 2, primary_pct: 50, primary_warn: false, secondary_pct: None, secondary_warn: false, live: true },
+        ];
+        for scale in [1.0, 1.5] {
+            let m = metrics(scale);
+            let h = (36.0 * scale).round() as u32;
+            let w = layout(None, &segs, &m, 30.0).ceil() as u32;
+            assert!(w > h * 3);
+            let pm = render(&segs, w, h, &m).expect("render failed");
+            assert_eq!((pm.width(), pm.height()), (w, h));
+        }
+    }
+}

@@ -264,11 +264,15 @@ impl SettingsView {
                 ch |= seg(ui, &mut v, &[("left", "Left"), ("used", "Used")]);
             });
             self.s.limits_as = v;
-            let mut v = self.s.limit_focus.clone();
-            row(ui, Ico::Kind("pill"), "Which limit", "For the pill. Automatic: the limit that gets tight before its reset at the current pace, else the 5-hour limit.", false, 170.0, |ui| {
-                ch |= select(ui, "focus", &mut v, &[("smart".to_string(), "Automatic".into()), ("most".into(), "Most used".into()), ("session".into(), "5h".into()), ("week".into(), "Week".into())]);
+            let mut v = if self.s.limit_focus == "week" { "week".to_string() } else { "session".to_string() };
+            let mut focus_ch = false;
+            row(ui, Ico::Kind("pill"), "Primary limit", "Ring and number in the pill; the bar underneath shows the other window.", false, 200.0, |ui| {
+                focus_ch = seg(ui, &mut v, &[("session", "5h"), ("week", "Week")]);
             });
-            self.s.limit_focus = v;
+            if focus_ch {
+                self.s.limit_focus = v;
+                ch = true;
+            }
             let mut v = self.s.period.clone();
             row(ui, Ico::Kind("timer"), "Period", "Spending, trend, models and projects", false, 170.0, |ui| {
                 ch |= select(ui, "period", &mut v, &PERIODS.map(|(k, t)| (k.to_string(), t.to_string())));

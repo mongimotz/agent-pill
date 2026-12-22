@@ -91,35 +91,25 @@ fn most_used<'a>(it: impl Iterator<Item = &'a LimitWindow>) -> Option<&'a LimitW
     })
 }
 
-/// The window to show: automatic (the one that gets tight, else the 5-hour one), most used, session or week.
-pub fn focused<'a>(ws: &'a [LimitWindow], focus: &str, limit_at: f64, now: i64) -> Option<&'a LimitWindow> {
-    let session = most_used(ws.iter().filter(|w| w.label == "Session"));
-    let week = most_used(ws.iter().filter(|w| w.label == "Week"));
-    match focus {
-        "session" => session.or(ws.first()),
-        "week" => week.or(ws.first()),
-        "most" => most_used(ws.iter()),
-        _ => ws
-            .iter()
-            .filter(|w| projected(w, now) >= 90.0 || w.used >= limit_at)
-            .max_by(|a, b| projected(a, now).total_cmp(&projected(b, now)))
-            .or(session)
-            .or(ws.first()),
+/// Primary and secondary limit windows for the pill (fixed pairing so the percentage never jumps):
+/// default (`"session"` or legacy `"smart"`/`"most"`): 5-hour primary, weekly secondary; `"week"`: swapped.
+/// Third-party quota groups (Antigravity's Claude group) stay out of the pill and remain visible in the panel.
+pub fn pill_windows<'a>(ws: &'a [LimitWindow], focus: &str) -> Option<(&'a LimitWindow, Option<&'a LimitWindow>)> {
+    let primary_pool: Vec<&LimitWindow> = ws.iter().filter(|w| w.group != Some("Claude")).collect();
+    let pool: Vec<&LimitWindow> = if primary_pool.is_empty() { ws.iter().collect() } else { primary_pool };
+    let session = most_used(pool.iter().copied().filter(|w| w.label == "Session"));
+    let week = most_used(pool.iter().copied().filter(|w| w.label == "Week"));
+    let (first, second) = if focus == "week" { (week, session) } else { (session, week) };
+    match (first, second) {
+        (Some(a), b) => Some((a, b)),
+        (None, Some(b)) => Some((b, None)),
+        (None, None) => pool.first().copied().map(|w| (w, None)),
     }
 }
 
 pub fn shown_pct(w: &LimitWindow, s: &Settings) -> f64 {
     let used = w.used.clamp(0.0, 100.0);
     if s.limits_as == "left" { 100.0 - used } else { used }
-}
-
-/// Compact label for the pill.
-pub fn tag(w: &LimitWindow) -> String {
-    let base = if w.label == "Week" { "week" } else { "5h" };
-    match w.group {
-        Some("Claude") => format!("Claude {base}"),
-        _ => base.to_string(),
-    }
 }
 
 /// Label for the Limits card and notifications (includes group when present).
@@ -369,4 +359,29 @@ pub fn icon(p: &Painter, kind: &str, r: Rect, c: Color32) {
 /// Square icon rect of `size` at the left of `r`, vertically centred.
 pub fn icon_rect(left: f32, cy: f32, size: f32) -> Rect {
     Rect::from_center_size(Pos2::new(left + size / 2.0, cy), Vec2::splat(size))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pill_windows_skips_claude_group_and_keeps_fixed_pairing() {
+        let ws = vec![
+            LimitWindow { label: "Session", group: Some("Gemini"), used: 10.0, resets_at: None, minutes: 300.0 },
+            LimitWindow { label: "Week", group: Some("Gemini"), used: 20.0, resets_at: None, minutes: 10080.0 },
+            LimitWindow { label: "Session", group: Some("Claude"), used: 95.0, resets_at: None, minutes: 300.0 },
+            LimitWindow { label: "Week", group: Some("Claude"), used: 50.0, resets_at: None, minutes: 10080.0 },
+        ];
+        for focus in ["session", "smart", "most"] {
+            let (p, s) = pill_windows(&ws, focus).unwrap();
+            assert_eq!((p.group, p.label), (Some("Gemini"), "Session"), "focus={focus}");
+            let s = s.unwrap();
+            assert_eq!((s.group, s.label), (Some("Gemini"), "Week"), "focus={focus}");
+        }
+        let (p, s) = pill_windows(&ws, "week").unwrap();
+        assert_eq!((p.group, p.label), (Some("Gemini"), "Week"));
+        let s = s.unwrap();
+        assert_eq!((s.group, s.label), (Some("Gemini"), "Session"));
+    }
 }
