@@ -13,5 +13,6 @@ Native Windows app in Rust (no Tauri, no WebView2). Windows only. Modelled on Vo
 - Autostart: `autostart.rs`, HKCU `...\CurrentVersion\Run` value "Agent Pill" (switch in Settings; install.ps1 sets the same value). On start the path is refreshed if enabled.
 - Release: push tag `vX.Y.Z` (match Cargo.toml version) → `.github/workflows/release.yml` builds and publishes `agent-pill.exe`. License MIT.
 - README images: `scripts/screenshots.ps1` (builds with `--features screenshots`, runs `agent-pill.exe --screenshots docs`; demo data in `src/screenshots.rs`). Both files are local only (gitignored); a clone builds without them.
+- Landing page (GitHub Pages, English, no build step): `docs/index.html` + `docs/site/`. Views follow the URL hash (`#agent-pill`, `#usage`). The Morpheus layers come from `scripts/slice_morpheus.py <original-200x200.png>`.
 - Known gaps: fast mode is not priced; models missing from OpenRouter have no API value. Codex limits appear only if its logs contain `rate_limits`. Not read: Antigravity app (IDE), Ollama, Cursor, GitHub Copilot.
 - Colours: never tell states apart by colour alone (accessibility). Warnings also use ⚠ text.

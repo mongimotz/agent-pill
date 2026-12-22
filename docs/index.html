@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Will you take the agent-pill?</title>
+<meta name="description" content="A small pill in the Windows taskbar that shows usage and plan limits for Claude Code, Codex, OpenCode and Antigravity CLI.">
+<meta name="theme-color" content="#000000">
+<meta property="og:title" content="Will you take the agent-pill?">
+<meta property="og:description" content="Usage and plan limits for your coding agents, in the Windows taskbar.">
+<meta property="og:image" content="https://mongimotz.github.io/agent-pill/take-the-agent-pill.jpg">
+<link rel="icon" type="image/png" href="icon.png">
+<link rel="stylesheet" href="site/style.css">
+<script src="site/main.js" defer></script>
+</head>
+<body data-view="choice">
+<canvas id="rain" aria-hidden="true"></canvas>
+
+<header>
+  <a class="brand" href="#" aria-label="agent-pill, back to the choice"><img src="icon.png" width="24" height="24" alt="">agent-pill</a>
+  <nav aria-label="Project links">
+    <a href="https://github.com/mongimotz/agent-pill">GitHub</a>
+    <a href="https://github.com/mongimotz/agent-pill/releases/latest">Latest release</a>
+  </nav>
+</header>
+
+<main>
+  <section id="view-choice" class="choice" aria-labelledby="question">
+    <h1 id="question">Will you take the agent-pill?</h1>
+    <div class="stage" id="stage">
+      <img class="layer body" src="site/body.png" width="200" height="200" alt="Pixel art of Morpheus in sunglasses and a leather coat, holding out a red pill and a blue pill">
+      <img class="layer glint red" src="site/glint-red.png" width="200" height="200" alt="">
+      <img class="layer glint blue" src="site/glint-blue.png" width="200" height="200" alt="">
+      <div class="layer hand red">
+        <img class="layer" src="site/hand-red.png" width="200" height="200" alt="">
+        <img class="layer lit" src="site/hand-red-lit.png" width="200" height="200" alt="">
+      </div>
+      <div class="layer hand blue">
+        <img class="layer" src="site/hand-blue.png" width="200" height="200" alt="">
+        <img class="layer lit" src="site/hand-blue-lit.png" width="200" height="200" alt="">
+      </div>
+      <button type="button" class="pick red" data-pill="red" aria-label="Red pill: agent-pill. See how deep your usage goes.">
+        <span class="name">agent-pill</span>
+        <span class="hint">See how deep your usage goes.</span>
+      </button>
+      <button type="button" class="pick blue" data-pill="blue" aria-label="Blue pill: /usage. Go back to sleep and type it again.">
+        <span class="name">/usage</span>
+        <span class="hint">Go back to sleep. Type it again.</span>
+      </button>
+    </div>
+  </section>
+
+  <section id="view-awake" class="awake" aria-labelledby="awake-title" hidden>
+    <div class="pitch">
+      <h2 id="awake-title" tabindex="-1">Welcome to the real usage.</h2>
+      <p>A native Windows taskbar pill for Claude Code, Codex, OpenCode and Antigravity CLI (<code>agy</code>). It shows your plan limits and running sessions, so you can stop asking.</p>
+      <p class="facts">About 11 MB of memory when idle. No WebView. Your logs are read locally.</p>
+      <div class="actions">
+        <a class="button red" href="https://github.com/mongimotz/agent-pill/releases/latest">Download agent-pill.exe</a>
+        <a class="button" href="https://github.com/mongimotz/agent-pill">View on GitHub</a>
+      </div>
+      <button type="button" class="back" data-home>Back to Morpheus <kbd>Esc</kbd></button>
+    </div>
+    <figure>
+      <img class="panel" src="panel.png" width="540" height="872" alt="The agent-pill panel: plan limits, today's API value, running sessions, hourly trend, models, projects and an activity grid">
+      <div class="taskbar">
+        <img src="pill.png" width="69" height="36" alt="The pill in the taskbar, showing a Claude session running for 3:50">
+        <span id="clock" aria-hidden="true">13:37</span>
+      </div>
+    </figure>
+  </section>
+
+  <section id="view-asleep" class="asleep" aria-labelledby="asleep-title" hidden>
+    <h2 id="asleep-title"><span>You take the blue pill.</span> <span>The story ends.</span></h2>
+    <p>You wake up in your terminal and type <code>/usage</code> again.</p>
+    <div class="terminal">
+      <div id="log" role="log" aria-label="Terminal output"></div>
+      <button type="button" id="prompt" aria-label="Run /usage again"><span aria-hidden="true">&gt; <span id="typed"></span><i class="cursor"></i></span><span class="enter" aria-hidden="true">Run it again <kbd>Enter</kbd></span></button>
+    </div>
+    <div class="actions">
+      <button type="button" class="button red" id="switch">Take the red pill instead</button>
+      <a class="button" href="https://github.com/mongimotz/agent-pill">View on GitHub</a>
+      <button type="button" class="back" data-home>Back to Morpheus <kbd>Esc</kbd></button>
+    </div>
+  </section>
+</main>
+
+<canvas id="wipe" aria-hidden="true"></canvas>
+<div class="eyelids" aria-hidden="true"></div>
+<noscript><p class="noscript">The pills need JavaScript. The links at the top work without it.</p></noscript>
+</body>
+</html>
