@@ -22,6 +22,10 @@ It reads Claude Code, Codex, OpenCode and the Antigravity CLI (`agy`).
   - a 13-week activity grid
   - period (···): today, 7 days, 30 days or all time
 - **Alerts**: a task is finished, you are near a plan limit, or you pass a daily API value budget.
+- **Keep awake** (card in the panel): keeps the PC and its screens on for 30 minutes to 8 hours, or until you turn it off. A cup in the pill shows that it is on.
+  - While an agent works, the PC does not sleep (the screens can). Settings turns this off.
+  - **Screens off** keeps the PC awake with dark screens. Mouse movement, notifications and input from programs do not bring them back. A key or click does.
+  - **Go to bed** turns the screens off and lets the agents finish. 10 minutes after the last one is done, the PC sleeps. A key or click cancels it.
 - **Settings** (right-click the pill, or ··· in the panel): which agents and cards to show and in which order, what the pill shows and where, alerts, price updates.
 - **Light**: one native Rust program, no WebView or browser engine. About 11 MB of memory when idle, about 20 MB with the panel open.
 

@@ -66,6 +66,7 @@ pub struct Settings {
     pub pill_live: bool,
     pub pill_readout: String, // "time" | "tokens" | "limit" | "cost"
     pub pill_idle: String,    // "limits" | "spend" | "logo"
+    pub awake_agents: bool, // keep the PC (not the screens) awake while agents work
     pub finish_alert: bool,
     pub finish_min_s: i64,
     pub limit_alert: bool,
@@ -75,7 +76,7 @@ pub struct Settings {
     pub history_dir: String,
 }
 
-pub const CARDS: [&str; 7] = ["limits", "spending", "now", "trend", "models", "projects", "activity"];
+pub const CARDS: [&str; 8] = ["awake", "limits", "spending", "now", "trend", "models", "projects", "activity"];
 
 pub fn app_dir() -> PathBuf {
     PathBuf::from(std::env::var("APPDATA").unwrap_or_else(|_| ".".into())).join("agent-pill")
@@ -110,6 +111,7 @@ impl Default for Settings {
             pill_live: true,
             pill_readout: "time".into(),
             pill_idle: "limits".into(),
+            awake_agents: true,
             finish_alert: true,
             finish_min_s: 60,
             limit_alert: true,
@@ -121,6 +123,16 @@ impl Default for Settings {
     }
 }
 
+/// Cards added in later versions join at their default position.
+fn complete_cards(cards: &mut Vec<Card>) {
+    cards.retain(|c| CARDS.contains(&c.id.as_str()));
+    for (i, id) in CARDS.iter().enumerate() {
+        if !cards.iter().any(|c| c.id == *id) {
+            cards.insert(i.min(cards.len()), Card { id: id.to_string(), on: true });
+        }
+    }
+}
+
 impl Settings {
     pub fn load() -> Settings {
         migrate();
@@ -128,13 +140,7 @@ impl Settings {
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_default();
-        // cards added in later versions join at the end
-        for id in CARDS {
-            if !s.cards.iter().any(|c| c.id == id) {
-                s.cards.push(Card { id: id.into(), on: true });
-            }
-        }
-        s.cards.retain(|c| CARDS.contains(&c.id.as_str()));
+        complete_cards(&mut s.cards);
         if s.history_dir.trim().is_empty() {
             s.history_dir = Settings::default().history_dir;
         }
@@ -156,6 +162,16 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_cards_join_at_their_default_position() {
+        let card = |id: &str| Card { id: id.into(), on: id != "trend" };
+        let mut cards: Vec<Card> = ["now", "limits", "gone", "spending", "trend", "models", "projects", "activity"].map(card).into();
+        complete_cards(&mut cards);
+        let ids: Vec<&str> = cards.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["awake", "now", "limits", "spending", "trend", "models", "projects", "activity"]);
+        assert!(!cards[4].on);
+    }
 
     #[test]
     fn provider_order_defaults_and_roundtrips() {

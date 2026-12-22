@@ -26,9 +26,9 @@ const CTRL: Color32 = Color32::from_rgb(0x3a, 0x3a, 0x3d);
 const CTRL_LINE: Color32 = Color32::from_rgb(0x4a, 0x4a, 0x4e);
 const HR: Color32 = Color32::from_rgb(0x33, 0x33, 0x36);
 
-const CARD_NAMES: [(&str, &str); 7] = [
+const CARD_NAMES: [(&str, &str); 8] = [
     ("limits", "Limits"), ("spending", "Spending"), ("now", "Now"), ("trend", "Trend"),
-    ("models", "Models"), ("projects", "Projects"), ("activity", "Activity"),
+    ("models", "Models"), ("projects", "Projects"), ("activity", "Activity"), ("awake", "Keep awake"),
 ];
 
 fn card_name(id: &str) -> &'static str {
@@ -36,7 +36,7 @@ fn card_name(id: &str) -> &'static str {
 }
 
 fn half(id: &str) -> bool {
-    !matches!(id, "trend" | "activity")
+    !matches!(id, "trend" | "activity" | "awake")
 }
 
 pub fn style(ctx: &egui::Context) {
@@ -304,6 +304,9 @@ impl SettingsView {
                 });
                 self.s.pill_readout = v;
             }
+            let mut on = self.s.awake_agents;
+            row(ui, Ico::Kind("awake"), "Keep the PC awake", "The screens can still turn off. Ends 10 minutes after the last agent is done.", false, 50.0, |ui| ch |= switch(ui, &mut on));
+            self.s.awake_agents = on;
             let mut v = self.s.pill_idle.clone();
             row(ui, Ico::Kind("idle"), "When no agent works", "", false, 200.0, |ui| {
                 ch |= select(ui, "idle", &mut v, &[("limits".to_string(), "Limits".into()), ("spend".into(), "Spending today".into()), ("logo".into(), "Logo only".into())]);

@@ -33,6 +33,8 @@ pub enum Seg {
         live: bool,
     },
     Sep,
+    /// The PC is kept awake.
+    Awake,
 }
 
 /// What the app tells the pill.
@@ -156,6 +158,24 @@ fn draw_warn(pm: &mut Pixmap, x: f32, cy: f32, size: f32) {
     let (dx, dy) = pt(12.0, 18.0);
     if let Some(dot) = PathBuilder::from_circle(dx, dy, (1.35 / 24.0 * size).max(0.8)) {
         pm.fill_path(&dot, &p, FillRule::Winding, Transform::identity(), None);
+    }
+}
+
+fn draw_cup(pm: &mut Pixmap, x: f32, cy: f32, size: f32) {
+    let k = size / 24.0;
+    let stroke = Stroke { width: (2.0 * k).max(1.0), line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() };
+    for (pts, closed) in crate::look::CUP {
+        let mut pb = PathBuilder::new();
+        for (i, (u, v)) in pts.iter().enumerate() {
+            let (px, py) = (x + u * k, cy - size / 2.0 + v * k);
+            if i == 0 { pb.move_to(px, py) } else { pb.line_to(px, py) }
+        }
+        if closed {
+            pb.close();
+        }
+        if let Some(path) = pb.finish() {
+            pm.stroke_path(&path, &paint(TEXT_RGB, 255), &stroke, Transform::identity(), None);
+        }
     }
 }
 
@@ -291,6 +311,12 @@ fn layout(mut pm: Option<&mut Pixmap>, segs: &[Seg], m: &Metrics, h: f32) -> f32
                     }
                 }
                 x += col_w;
+            }
+            Seg::Awake => {
+                if let Some(pm) = pm.as_deref_mut() {
+                    draw_cup(pm, x, cy, m.logo);
+                }
+                x += m.logo;
             }
             Seg::Sep => {
                 let sw = m.s.round().max(1.0);
@@ -499,6 +525,7 @@ mod tests {
             Seg::Gauge { provider: 1, primary_pct: 14, primary_warn: true, secondary_pct: Some(0), secondary_warn: false, live: false },
             Seg::Sep,
             Seg::Gauge { provider: 2, primary_pct: 50, primary_warn: false, secondary_pct: None, secondary_warn: false, live: true },
+            Seg::Awake,
         ];
         for scale in [1.0, 1.5] {
             let m = metrics(scale);

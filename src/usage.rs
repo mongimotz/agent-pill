@@ -26,6 +26,12 @@ pub const PROVIDER_IDS: [&str; N] = ["claude", "codex", "opencode", "antigravity
 pub const HISTORY_DAYS: i64 = 91;
 /// A running turn whose log stays silent this long is not shown as working.
 pub const IDLE_TURN_MS: i64 = 10 * 60 * 1000;
+/// Agents count as done when no log grew for this long. Short enough to matter,
+/// long enough for the pauses between a background task and the agent's next turn.
+pub const QUIET_MS: i64 = 10 * 60 * 1000;
+/// A running tool, such as a build, writes nothing until it is done. After this
+/// long it more likely hangs or waits for a permission.
+const TOOL_MS: i64 = 60 * 60 * 1000;
 /// Claude repeats a streamed response a few lines later, with growing usage;
 /// the last few responses are kept to replace them with the larger copy.
 const RECENT_IDS: usize = 512;
@@ -122,6 +128,10 @@ impl Totals {
 pub struct Scanner {
     home: PathBuf,
     prices: Prices,
+    /// newest conversation record of any Claude session or subagent
+    last_activity: i64,
+    /// tools without a result yet, by id
+    open_tools: HashMap<String, i64>,
     tails: HashMap<PathBuf, u64>,
     totals: Totals,
     recent: VecDeque<Contrib>,
@@ -268,6 +278,8 @@ impl Scanner {
             home: PathBuf::from(std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into())),
             prices,
             tails: HashMap::new(),
+            last_activity: 0,
+            open_tools: HashMap::new(),
             totals: Totals::default(),
             recent: VecDeque::new(),
             seen: HashSet::new(),
@@ -302,9 +314,18 @@ impl Scanner {
         // forget finished sessions after a day
         let old = now_ms() - 86_400_000;
         self.turns.retain(|_, t| t.working || t.last_write > old);
+        self.open_tools.retain(|_, ts| *ts > old);
         let keep = Local::now().date_naive().pred_opt().map(|d| d.to_string()).unwrap_or_default();
         self.totals.hours.retain(|d, _| *d >= keep);
         changed
+    }
+
+    /// Agents count as busy until this time. Wider than the live turns: it also
+    /// sees subagents, turns that a background task started, and long tools.
+    pub fn busy_until(&self) -> i64 {
+        let turns = self.all_turns().map(|t| t.last_write + if t.working { TOOL_MS } else { QUIET_MS });
+        let tools = self.open_tools.values().map(|ts| ts + TOOL_MS);
+        turns.chain(tools).fold(self.last_activity + QUIET_MS, i64::max)
     }
 
     /// Daily totals from all logs.
@@ -428,6 +449,16 @@ impl Scanner {
         };
         let kind = rec["type"].as_str().unwrap_or("");
         let sidechain = rec["isSidechain"].as_bool().unwrap_or(false);
+        if matches!(kind, "user" | "assistant") {
+            self.last_activity = self.last_activity.max(ts);
+            for part in rec["message"]["content"].as_array().into_iter().flatten() {
+                if let Some(id) = part["id"].as_str().filter(|_| part["type"] == "tool_use") {
+                    self.open_tools.insert(id.to_string(), ts);
+                } else if let Some(id) = part["tool_use_id"].as_str() {
+                    self.open_tools.remove(id);
+                }
+            }
+        }
 
         if kind == "assistant" {
             let msg = &rec["message"];
@@ -794,5 +825,38 @@ impl Scanner {
         self.agy_convs = convs;
         self.agy_turns = turns;
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn at(ts: i64) -> String {
+        chrono::DateTime::from_timestamp_millis(ts).unwrap().to_rfc3339()
+    }
+
+    #[test]
+    fn busy_covers_tools_subagents_and_the_quiet_time() {
+        let t = 1_790_000_000_000;
+        let min = 60_000;
+        let mut sc = Scanner::new(Prices::default());
+        let tool = |ts, id: &str| json!({"type": "assistant", "timestamp": at(ts), "message": {"content": [{"type": "tool_use", "id": id}]}});
+        let result = |ts, id: &str| json!({"type": "user", "timestamp": at(ts), "message": {"content": [{"type": "tool_result", "tool_use_id": id}]}});
+        // two tools at once, without a turn that counts as working
+        sc.claude_record(&tool(t, "a"), true, "k");
+        sc.claude_record(&tool(t + min, "b"), true, "k");
+        sc.claude_record(&result(t + 2 * min, "a"), true, "k");
+        assert_eq!(sc.busy_until(), t + min + TOOL_MS);
+        sc.claude_record(&result(t + 3 * min, "b"), true, "k");
+        assert_eq!(sc.busy_until(), t + 3 * min + QUIET_MS);
+        // a subagent
+        let sub = json!({"type": "assistant", "isSidechain": true, "timestamp": at(t + 8 * min), "message": {"content": [{"type": "text", "text": "x"}]}});
+        sc.claude_record(&sub, false, "k");
+        assert_eq!(sc.busy_until(), t + 8 * min + QUIET_MS);
+        // titles and summaries are no work
+        sc.claude_record(&json!({"type": "summary", "timestamp": at(t + 9 * min)}), true, "k");
+        assert_eq!(sc.busy_until(), t + 8 * min + QUIET_MS);
     }
 }

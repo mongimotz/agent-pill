@@ -2,6 +2,7 @@
 
 mod agy;
 mod autostart;
+mod awake;
 mod gfx;
 mod history;
 mod host;
@@ -259,6 +260,7 @@ fn scan_loop(state: State) {
             }
         }
         let logs_changed = sc.poll();
+        awake::set_agents(sc.busy_until(), settings.awake_agents);
         let enabled = settings.providers;
         let now = now_ms();
 
@@ -608,6 +610,7 @@ impl App {
         win.h = (room * win.ppp) as u32;
         let (pw, ppp) = (win.w, win.ppp);
         let mut actions = vec![];
+        view.awake = awake::state();
         win.frame(|ui| view.ui(ui, &snap, &settings, room, &mut actions), |h| panel_place(&state, pw, h, ppp));
         out.extend(actions.into_iter().map(Do::Panel));
         if !self.panel_shown {
@@ -640,6 +643,24 @@ impl App {
                 if let Some((_, v)) = self.settings.as_mut() {
                     v.s = s;
                 }
+            }
+            Do::Panel(panel::Action::Awake(a)) => {
+                match a {
+                    panel::Awake::Off => awake::stop(),
+                    panel::Awake::Keep(minutes) => awake::keep(minutes),
+                }
+                if let Some((w, _)) = self.panel.as_mut() {
+                    w.want_frame();
+                    schedule(w);
+                }
+            }
+            Do::Panel(panel::Action::ScreensOff) => {
+                self.close_panel();
+                awake::screens_off();
+            }
+            Do::Panel(panel::Action::GoToBed) => {
+                self.close_panel();
+                awake::go_to_bed();
             }
             Do::Panel(panel::Action::Settings) => self.open_settings(),
             Do::Panel(panel::Action::SaveHistory) | Do::Settings(settings_view::Action::SaveHistory) => self.state.lock().unwrap().save_now = true,
@@ -762,7 +783,11 @@ struct PillHost {
 impl pill::Host for PillHost {
     fn segments(&self) -> Vec<Seg> {
         let s = self.state.lock().unwrap();
-        pill_segments(&s.settings, &s.pill)
+        let mut segs = pill_segments(&s.settings, &s.pill);
+        if awake::state().active() {
+            segs.push(Seg::Awake);
+        }
+        segs
     }
 
     fn place(&self, w: u32, scale: f64) -> Option<(i32, i32, u32)> {
@@ -876,6 +901,7 @@ fn main() {
         )
     });
 
+    awake::start();
     host::register(Some(window_proc));
     APP.with(|a| *a.borrow_mut() = Some(App { state: state.clone(), panel: None, settings: None, panel_closed_at: None, panel_shown: false }));
     if pill::create(Box::new(PillHost { state })).is_none() {

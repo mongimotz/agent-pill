@@ -277,6 +277,14 @@ pub fn logo(p: &Painter, provider: u8, r: Rect, color: Option<Color32>) {
     p.image(tex.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), c);
 }
 
+/// Coffee cup in the 24-unit design box, also drawn by the pill: (points, closed).
+pub const CUP: [(&[(f32, f32)], bool); 4] = [
+    (&[(3.5, 9.0), (17.0, 9.0), (17.0, 16.5), (14.0, 20.0), (6.5, 20.0), (3.5, 16.5)], true),
+    (&[(17.0, 11.0), (21.0, 11.0), (21.0, 16.0), (17.0, 16.0)], false),
+    (&[(7.5, 2.5), (7.5, 5.5)], false),
+    (&[(13.0, 2.5), (13.0, 5.5)], false),
+];
+
 /// Small line icons, drawn after the old SVGs.
 pub fn icon(p: &Painter, kind: &str, r: Rect, c: Color32) {
     let b = Box24 { r };
@@ -337,6 +345,22 @@ pub fn icon(p: &Painter, kind: &str, r: Rect, c: Color32) {
             line(p, &b, &arc(20.0, 160.0), false, 2.0, c);
             line(p, &b, &[(4.0, 4.0), (4.0, 9.0), (9.0, 9.0)], false, 2.0, c);
             line(p, &b, &[(20.0, 20.0), (20.0, 15.0), (15.0, 15.0)], false, 2.0, c);
+        }
+        "awake" => {
+            for (pts, closed) in CUP {
+                line(p, &b, pts, closed, 2.0, c);
+            }
+        }
+        "bed" => {
+            line(p, &b, &[(3.0, 5.0), (3.0, 20.0)], false, 2.0, c);
+            line(p, &b, &[(3.0, 16.5), (21.0, 16.5)], false, 2.0, c);
+            line(p, &b, &[(21.0, 20.0), (21.0, 12.0), (19.0, 9.5), (11.0, 9.5), (11.0, 16.5)], false, 2.0, c);
+            circle(p, &b, 7.0, 12.0, 1.8, 2.0, c);
+        }
+        "screen_off" => {
+            rrect(p, &b, 2.5, 4.0, 19.0, 13.0, 2.0, None, Some((2.0, c)));
+            line(p, &b, &[(8.0, 21.0), (16.0, 21.0)], false, 2.0, c);
+            line(p, &b, &[(8.5, 14.0), (15.5, 7.0)], false, 2.0, c);
         }
         "idle" => {
             // crescent moon

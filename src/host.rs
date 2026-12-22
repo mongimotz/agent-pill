@@ -32,6 +32,8 @@ pub struct Win {
     /// size in pixels
     pub w: u32,
     pub h: u32,
+    /// height of a layered window in points, from the last frame
+    shown: Option<f32>,
     canvas: Canvas,
     cursor: CursorIcon,
     start: Instant,
@@ -158,6 +160,7 @@ impl Win {
                 layered,
                 w: pw.max(1),
                 h: ph.max(1),
+                shown: None,
                 canvas: Canvas::new(1, 1, [0; 4]),
                 cursor: CursorIcon::Default,
                 start: Instant::now(),
@@ -326,7 +329,11 @@ impl Win {
     /// height its content needs (points); a layered window is cut to it and
     /// placed where `place` says (screen pixels, given the height in pixels).
     pub fn frame(&mut self, mut ui: impl FnMut(&mut egui::Ui) -> f32, place: impl FnOnce(u32) -> (i32, i32)) {
-        let size = self.size_points();
+        let mut size = self.size_points();
+        // egui keeps tooltips inside this area, so it must end where the window is cut
+        if let Some(h) = self.shown {
+            size.y = size.y.min(h);
+        }
         let mut input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
             time: Some(self.start.elapsed().as_secs_f64()),
@@ -364,6 +371,10 @@ impl Win {
         } else {
             None
         };
+        if self.layered && self.shown != Some(content) {
+            self.shown = Some(content);
+            self.want_frame();
+        }
     }
 
     fn present(&self, at: Option<(i32, i32)>, shown_h: u32) {

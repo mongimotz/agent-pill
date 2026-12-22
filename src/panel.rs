@@ -22,13 +22,29 @@ pub enum Action {
     SaveHistory,
     Quit,
     Close,
+    Awake(Awake),
+    ScreensOff,
+    GoToBed,
 }
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Awake {
+    Off,
+    /// Minutes; None: until turned off.
+    Keep(Option<i64>),
+}
+
+const AWAKE: [(Awake, &str); 7] = [
+    (Awake::Off, "Off"), (Awake::Keep(Some(30)), "30m"), (Awake::Keep(Some(60)), "1h"), (Awake::Keep(Some(120)), "2h"),
+    (Awake::Keep(Some(240)), "4h"), (Awake::Keep(Some(480)), "8h"), (Awake::Keep(None), "∞"),
+];
 
 #[derive(Default)]
 pub struct PanelView {
     menu: bool,
     hover_bar: Option<usize>,
     scroll: f32,
+    pub awake: crate::awake::State,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -40,11 +56,12 @@ enum Tile {
     Models,
     Projects,
     Activity,
+    Awake,
 }
 
 impl Tile {
     fn half(self) -> bool {
-        !matches!(self, Tile::Trend | Tile::Activity)
+        !matches!(self, Tile::Trend | Tile::Activity | Tile::Awake)
     }
 }
 
@@ -95,7 +112,7 @@ fn right_label(p: &Painter, r: Rect, cy: f32, t: &str) -> Rect {
 impl PanelView {
     fn tiles(&self, c: &Ctx) -> Vec<Tile> {
         let mut out = vec![];
-        for card in c.s.cards.iter().filter(|k| k.on) {
+        for card in c.s.cards.iter().filter(|k| k.on || (k.id == "awake" && self.awake.active())) {
             match card.id.as_str() {
                 "limits" => {
                     for &i in &c.s.provider_order {
@@ -111,6 +128,7 @@ impl PanelView {
                 "models" => out.push(Tile::Models),
                 "projects" => out.push(Tile::Projects),
                 "activity" => out.push(Tile::Activity),
+                "awake" => out.push(Tile::Awake),
                 _ => {}
             }
         }
@@ -146,6 +164,7 @@ impl PanelView {
                 if n > 0.0 { n * 17.0 + (n - 1.0) * 7.0 } else { 17.0 }
             }
             Tile::Activity => 124.0,
+            Tile::Awake => 28.0 + 8.0 + 28.0,
         };
         12.0 + 28.0 + body + 13.0
     }
@@ -228,7 +247,7 @@ impl PanelView {
                 let r = Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, *h));
                 if r.max.y > 0.0 && r.min.y < visible {
                     p.rect_filled(r, 16.0, CARD);
-                    self.card(ui, &p, *t, r, &c, hover);
+                    self.card(ui, &p, *t, r, &c, hover, actions);
                 }
                 x += w + GAP;
             }
@@ -312,7 +331,7 @@ impl PanelView {
         total
     }
 
-    fn card(&mut self, ui: &Ui, p: &Painter, t: Tile, r: Rect, c: &Ctx, hover: Option<Pos2>) {
+    fn card(&mut self, ui: &Ui, p: &Painter, t: Tile, r: Rect, c: &Ctx, hover: Option<Pos2>, actions: &mut Vec<Action>) {
         let tips = !c.menu_open;
         let period_label = PERIODS[c.pi].1;
         let per = &c.snap.periods[c.pi];
@@ -538,6 +557,130 @@ impl PanelView {
                     ky += 17.0;
                 }
             }
+            Tile::Awake => {
+                use crate::awake::Keep;
+                let cy = card_head(p, r, "Keep awake", |ir| icon(p, "awake", ir, DIM));
+                let current = match self.awake.keep {
+                    Keep::Off => {
+                        if crate::awake::for_agents() {
+                            right_label(p, r, cy, "Awake for agents");
+                        }
+                        Awake::Off
+                    }
+                    Keep::Forever => Awake::Keep(None),
+                    Keep::For { minutes, ends } => {
+                        right_label(p, r, cy, &format!("{} left", until(ends - c.now)));
+                        Awake::Keep(Some(minutes))
+                    }
+                };
+                // below an open menu nothing reacts
+                let button = |id: &str, br: Rect, tip: &str| -> (bool, bool) {
+                    if !tips {
+                        return (false, false);
+                    }
+                    let resp = ui.interact(br, egui::Id::NULL.with("ai").with(("awake", id)), Sense::click());
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    let out = (resp.hovered(), resp.clicked());
+                    if !tip.is_empty() {
+                        resp.on_hover_text(tip);
+                    }
+                    out
+                };
+                let track = Rect::from_min_size(Pos2::new(x0, body), Vec2::new(x1 - x0, 28.0));
+                p.rect_filled(track, 8.0, TRACK);
+                let w = (track.width() - 4.0) / AWAKE.len() as f32;
+                for (k, (choice, label)) in AWAKE.iter().enumerate() {
+                    let br = Rect::from_min_size(Pos2::new(track.min.x + 2.0 + k as f32 * w, track.min.y + 2.0), Vec2::new(w, 24.0));
+                    let (hovered, clicked) = button(label, br, if *choice == Awake::Keep(None) { "Until you turn it off" } else { "" });
+                    let on = *choice == current;
+                    if on {
+                        p.rect_filled(br, 6.0, if *choice == Awake::Off { Color32::from_rgb(0x55, 0x55, 0x5a) } else { BLUE });
+                    }
+                    text(p, br.center(), Align2::CENTER_CENTER, label, if on { sb(12.5) } else { reg(12.5) }, if on || hovered { TEXT } else { DIM });
+                    if clicked {
+                        actions.push(Action::Awake(*choice));
+                    }
+                }
+                let bw = (x1 - x0 - 8.0) / 2.0;
+                for (k, (label, ic, tip)) in [
+                    ("Screens off", "screen_off", "The PC stays awake. A key or click turns the screens on again."),
+                    ("Go to bed", "bed", "Screens off now. The PC sleeps 10 minutes after the last agent is done. A key or click cancels."),
+                ].into_iter().enumerate() {
+                    let br = Rect::from_min_size(Pos2::new(x0 + k as f32 * (bw + 8.0), body + 36.0), Vec2::new(bw, 28.0));
+                    let (hovered, clicked) = button(label, br, tip);
+                    p.rect_filled(br, 8.0, if hovered { Color32::from_rgb(0x38, 0x38, 0x3c) } else { TRACK });
+                    let g = p.layout_no_wrap(label.to_string(), reg(12.5), TEXT);
+                    let left = br.center().x - (g.size().x + 21.0) / 2.0;
+                    icon(p, ic, icon_rect(left, br.center().y, 14.0), TEXT);
+                    p.galley(Pos2::new(left + 21.0, br.center().y - g.size().y / 2.0), g, TEXT);
+                    if clicked {
+                        actions.push(if k == 0 { Action::ScreensOff } else { Action::GoToBed });
+                    }
+                }
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn click(at: Pos2) -> Vec<Action> {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::host::fonts());
+        let mut s = Settings::default();
+        s.cards.retain(|c| c.id == "awake");
+        let mut view = PanelView::default();
+        let mut actions = vec![];
+        let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        for (i, events) in [vec![], vec![egui::Event::PointerMoved(at)], vec![press(true)], vec![press(false)]].into_iter().enumerate() {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(WIDTH, 400.0))), time: Some(i as f64 * 0.05), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                view.ui(ui, &Snapshot::default(), &s, 400.0, &mut actions);
+            });
+            out.textures_delta.clear();
+        }
+        actions
+    }
+
+    /// `host` gives egui the height of the content, so tips must fit in it.
+    #[test]
+    fn tips_stay_inside_the_panel() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::host::fonts());
+        let mut s = Settings::default();
+        s.cards.retain(|c| c.id == "awake" || c.id == "activity");
+        s.cards.reverse();
+        let mut view = PanelView::default();
+        let (mut height, mut lowest, mut shapes) = (2000.0, 0.0f32, vec![]);
+        for i in 0..8 {
+            // on "Go to bed", the lowest button
+            let at = Pos2::new(391.0, height - PAD - 13.0 - 14.0);
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(WIDTH, height))),
+                time: Some(i as f64),
+                events: if i == 1 { vec![egui::Event::PointerMoved(at)] } else { vec![] },
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| height = view.ui(ui, &Snapshot::default(), &s, 2000.0, &mut vec![]));
+            out.textures_delta.clear();
+            shapes.push(out.shapes.len());
+            lowest = if i < 2 { 0.0 } else { out.shapes.iter().map(|c| c.shape.visual_bounding_rect()).filter(|r| r.is_finite()).fold(lowest, |m, r| m.max(r.max.y)) };
+        }
+        assert!(shapes[7] > shapes[0], "no tip shown: {shapes:?}");
+        assert!(lowest <= height, "{lowest} is below {height}");
+    }
+
+    #[test]
+    fn awake_card_buttons_react() {
+        let y = PAD + HEAD_H + 40.0 + 14.0;
+        assert!(matches!(click(Pos2::new(67.0, y))[..], [Action::Awake(Awake::Off)]));
+        assert!(matches!(click(Pos2::new(202.0, y))[..], [Action::Awake(Awake::Keep(Some(60)))]));
+        assert!(matches!(click(Pos2::new(473.0, y))[..], [Action::Awake(Awake::Keep(None))]));
+        assert!(matches!(click(Pos2::new(148.0, y + 36.0))[..], [Action::ScreensOff]));
+        assert!(matches!(click(Pos2::new(391.0, y + 36.0))[..], [Action::GoToBed]));
     }
 }
