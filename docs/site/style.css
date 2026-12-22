@@ -163,7 +163,7 @@ kbd { font: inherit; font-size: .8125rem; border: 1px solid var(--line); padding
 }
 .pitch { display: grid; gap: 20px; justify-items: start; }
 .facts { color: var(--soft); font-size: .875rem; }
-figure { width: min(calc((100svh - 190px) * 540 / 872), 400px); min-width: 280px; }
+figure { width: min(calc((100svh - 190px) * 540 / 999), 400px); min-width: 280px; }
 .panel { display: block; width: 100%; height: auto; }
 .taskbar {
   display: flex;
