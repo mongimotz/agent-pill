@@ -454,6 +454,9 @@ fn poll_limits_loop(
     target: fn(&mut Shared) -> &mut limits::PlanLimits,
     fetch: fn() -> Result<limits::PlanLimits, String>,
 ) {
+    // keep the CLIs out of the login rush; opening the panel fetches at once
+    const START_DELAY: Duration = Duration::from_secs(120);
+    let started = Instant::now();
     let mut last: Option<Instant> = None;
     let mut failures = 0u32;
     loop {
@@ -462,6 +465,10 @@ fn poll_limits_loop(
             let d = take_due(&mut s);
             (s.panel_open, d, s.settings.providers[provider as usize])
         };
+        if last.is_none() && !open && !due && started.elapsed() < START_DELAY {
+            std::thread::sleep(Duration::from_secs(3));
+            continue;
+        }
         let every = if failures > 0 {
             Duration::from_secs(300 * (1u64 << failures.min(3)))
         } else if open {

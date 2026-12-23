@@ -171,8 +171,15 @@ fn parse_agy_usage(text: &str) -> Result<Vec<LimitWindow>, String> {
 
 pub fn fetch_agy() -> Result<PlanLimits, String> {
     let exe = find_agy().ok_or("Antigravity CLI not found")?;
+    // `agy usage` starts every MCP server in ~/.gemini/config/mcp_config.json and has no
+    // flag or setting against it. An empty home avoids that; the login is in the
+    // Windows credential store, so it still works.
+    let home = PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join("agent-pill").join("agy-home");
+    std::fs::create_dir_all(&home).map_err(|e| format!("Cannot create {}: {e}", home.display()))?;
     let mut cmd = Command::new(exe);
     cmd.args(["usage", "--json"])
+        .env("USERPROFILE", &home)
+        .env("HOME", &home)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
