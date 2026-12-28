@@ -1,11 +1,11 @@
-//! Win32 windows that show egui: input goes in as egui events, egui's output
-//! is drawn by `gfx` and copied to the window. The panel is a layered window
-//! (rounded, transparent corners); the settings are a normal window.
+//! Win32 windows that show egui: input goes in as egui events, egui's shapes
+//! are painted directly into a persistent BGRA DIB section by `gfx` and copied
+//! to the window with zero per-frame allocations or channel swizzling.
 
-use crate::gfx::{Canvas, Raster};
+use crate::gfx::{CanvasMut, Raster};
 use egui::{CursorIcon, Event, Key, Modifiers, PointerButton, Pos2, Rect, Vec2};
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
@@ -18,13 +18,88 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_MOUSEHWHEEL: u32 = 0x020E;
 
-pub const BG_SETTINGS: [u8; 4] = [0x1c, 0x1c, 0x1e, 0xff];
+/// Premultiplied BGRA background for the Settings window (#1c1c1e).
+pub const BG_SETTINGS: [u8; 4] = [0x1e, 0x1c, 0x1c, 0xff];
+
+/// Persistent Win32 32-bit BGRA DIB backbuffer owned by a window.
+struct Dib {
+    dc: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut [u8; 4],
+    w: usize,
+    h: usize,
+}
+
+impl Dib {
+    fn new(w: usize, h: usize) -> Option<Dib> {
+        let (w, h) = (w.max(1), h.max(1));
+        unsafe {
+            let screen = GetDC(None);
+            let dc = CreateCompatibleDC(Some(screen));
+            ReleaseDC(None, screen);
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w as i32,
+                    biHeight: -(h as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            let Ok(bmp) = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+                let _ = DeleteDC(dc);
+                return None;
+            };
+            let old = SelectObject(dc, bmp.into());
+            Some(Dib { dc, bmp, old, bits: bits as *mut [u8; 4], w, h })
+        }
+    }
+
+    fn pixels_mut(&mut self) -> &mut [[u8; 4]] {
+        unsafe { std::slice::from_raw_parts_mut(self.bits, self.w * self.h) }
+    }
+}
+
+impl Drop for Dib {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            let _ = DeleteObject(self.bmp.into());
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
+/// Persistent warm egui context + texture rasteriser (avoids reloading fonts and atlas on every panel open).
+pub struct WarmUi {
+    pub ctx: egui::Context,
+    pub raster: Raster,
+}
+
+impl WarmUi {
+    pub fn new() -> WarmUi {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(fonts());
+        ctx.all_styles_mut(|s| {
+            s.animation_time = 0.0;
+            s.visuals = egui::Visuals::dark();
+        });
+        WarmUi { ctx, raster: Raster::default() }
+    }
+}
 
 pub struct Win {
     pub hwnd: HWND,
     pub ctx: egui::Context,
     raster: Raster,
+    dib: Option<Dib>,
     events: Vec<Event>,
     mods: Modifiers,
     pub ppp: f32,
@@ -34,47 +109,61 @@ pub struct Win {
     pub h: u32,
     /// height of a layered window in points, from the last frame
     shown: Option<f32>,
-    canvas: Canvas,
     cursor: CursorIcon,
     start: Instant,
+    last_present: Instant,
     tracking: bool,
+    capture_count: u8,
+    held_primary: bool,
+    held_secondary: bool,
+    last_pos: Pos2,
     pub focused: bool,
     /// a frame is wanted at or after this instant
     pub due: Option<Instant>,
 }
 
-/// Fonts like the old web pages: Segoe UI, semibold and bold as named families.
+/// Fonts loaded once per process: Segoe UI, semibold, bold, and symbol fallback.
 pub fn fonts() -> egui::FontDefinitions {
-    let dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into()) + "\\Fonts\\";
-    let mut defs = egui::FontDefinitions::default();
-    let fallback: Vec<String> = defs.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or_default();
-    let mut add = |name: &str, file: &str| -> bool {
-        match std::fs::read(format!("{dir}{file}")) {
-            Ok(b) => {
-                defs.font_data.insert(name.into(), Arc::new(egui::FontData::from_owned(b)));
-                true
-            }
-            Err(_) => false,
-        }
-    };
-    let have = [add("segoe", "segoeui.ttf"), add("segoe-sb", "seguisb.ttf"), add("segoe-b", "segoeuib.ttf"), add("symbol", "seguisym.ttf")];
-    let fam = |first: &str, ok: bool| -> Vec<String> {
-        let mut v = vec![];
-        if ok {
-            v.push(first.to_string());
-        } else if have[0] {
-            v.push("segoe".into());
-        }
-        if have[3] {
-            v.push("symbol".into());
-        }
-        v.extend(fallback.iter().cloned());
-        v
-    };
-    defs.families.insert(egui::FontFamily::Proportional, fam("segoe", have[0]));
-    defs.families.insert(egui::FontFamily::Name("sb".into()), fam("segoe-sb", have[1]));
-    defs.families.insert(egui::FontFamily::Name("b".into()), fam("segoe-b", have[2]));
-    defs
+    static CACHE: OnceLock<egui::FontDefinitions> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into()) + "\\Fonts\\";
+            let mut defs = egui::FontDefinitions::default();
+            let fallback: Vec<String> = defs.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or_default();
+            let mut add = |name: &str, file: &str| -> bool {
+                match std::fs::read(format!("{dir}{file}")) {
+                    Ok(b) => {
+                        defs.font_data.insert(name.into(), Arc::new(egui::FontData::from_owned(b)));
+                        true
+                    }
+                    Err(_) => false,
+                }
+            };
+            let have = [
+                add("segoe", "segoeui.ttf"),
+                add("segoe-sb", "seguisb.ttf"),
+                add("segoe-b", "segoeuib.ttf"),
+                add("symbol", "seguisym.ttf"),
+            ];
+            let fam = |first: &str, ok: bool| -> Vec<String> {
+                let mut v = vec![];
+                if ok {
+                    v.push(first.to_string());
+                } else if have[0] {
+                    v.push("segoe".into());
+                }
+                if have[3] {
+                    v.push("symbol".into());
+                }
+                v.extend(fallback.iter().cloned());
+                v
+            };
+            defs.families.insert(egui::FontFamily::Proportional, fam("segoe", have[0]));
+            defs.families.insert(egui::FontFamily::Name("sb".into()), fam("segoe-sb", have[1]));
+            defs.families.insert(egui::FontFamily::Name("b".into()), fam("segoe-b", have[2]));
+            defs
+        })
+        .clone()
 }
 
 pub fn sb(size: f32) -> egui::FontId {
@@ -110,8 +199,8 @@ pub fn register(proc: WNDPROC) {
 }
 
 impl Win {
-    /// `w`, `h` in points for the settings window; the panel is sized on each frame.
-    pub fn new(layered: bool, title: &str, w: f32, h: f32, owner: Option<HWND>) -> Option<Win> {
+    /// Creates a new Win32 window, optionally reusing a warm `egui::Context` and `Raster`.
+    pub fn new(layered: bool, title: &str, w: f32, h: f32, owner: Option<HWND>, warm: Option<WarmUi>) -> Option<Win> {
         unsafe {
             let module = GetModuleHandleW(None).ok()?;
             let title: Vec<u16> = title.encode_utf16().chain([0]).collect();
@@ -126,17 +215,12 @@ impl Win {
             ).ok()?;
             let dpi = GetDpiForWindow(hwnd);
             let ppp = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
-            let ctx = egui::Context::default();
-            ctx.set_fonts(fonts());
-            ctx.all_styles_mut(|s| {
-                s.animation_time = 0.0;
-                s.visuals = egui::Visuals::dark();
-            });
+            let reused = warm.is_some();
+            let warm = warm.unwrap_or_else(WarmUi::new);
             let (pw, ph) = ((w * ppp) as u32, (h * ppp) as u32);
             if !layered {
                 let dark: i32 = 1;
                 let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as _, 4);
-                // centred on the monitor of the cursor
                 let mut pt = POINT::default();
                 let _ = GetCursorPos(&mut pt);
                 let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
@@ -150,23 +234,29 @@ impl Win {
                 let y = wa.top + (wa.bottom - wa.top - oh) / 2;
                 let _ = SetWindowPos(hwnd, None, x, y, ow, oh, SWP_NOZORDER | SWP_NOACTIVATE);
             }
+            let now = Instant::now();
             let mut win = Win {
                 hwnd,
-                ctx,
-                raster: Raster::default(),
-                events: vec![],
+                ctx: warm.ctx,
+                raster: warm.raster,
+                dib: None,
+                events: if reused { vec![Event::PointerGone] } else { vec![] },
                 mods: Modifiers::default(),
                 ppp,
                 layered,
                 w: pw.max(1),
                 h: ph.max(1),
                 shown: None,
-                canvas: Canvas::new(1, 1, [0; 4]),
                 cursor: CursorIcon::Default,
-                start: Instant::now(),
+                start: now,
+                last_present: now - Duration::from_secs(1),
                 tracking: false,
+                capture_count: 0,
+                held_primary: false,
+                held_secondary: false,
+                last_pos: Pos2::ZERO,
                 focused: false,
-                due: Some(Instant::now()),
+                due: Some(now),
             };
             if !layered {
                 win.client_size();
@@ -175,7 +265,7 @@ impl Win {
         }
     }
 
-    fn client_size(&mut self) {
+    pub fn client_size(&mut self) {
         let mut r = RECT::default();
         unsafe {
             let _ = GetClientRect(self.hwnd, &mut r);
@@ -192,6 +282,16 @@ impl Win {
         self.due = Some(Instant::now());
     }
 
+    pub fn want_frame_paced(&mut self) {
+        let next = self.last_present + Duration::from_millis(8);
+        let now = Instant::now();
+        let target = if next > now { next } else { now };
+        self.due = Some(match self.due {
+            Some(existing) if existing < target => existing,
+            _ => target,
+        });
+    }
+
     fn pos(&self, lp: LPARAM) -> Pos2 {
         let x = (lp.0 & 0xffff) as i16 as f32;
         let y = ((lp.0 >> 16) & 0xffff) as i16 as f32;
@@ -206,53 +306,122 @@ impl Win {
         }
     }
 
-    /// Feeds a window message to egui. Returns true when it was used.
-    pub fn input(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
+    /// Feeds a window message to egui. Returns `(used, immediate)` where `immediate`
+    /// requests a synchronous draw (clicks/keys) vs frame-paced coalescing (mouse moves).
+    pub fn input(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> (bool, bool) {
         self.mods = Win::modifiers();
         let mods = self.mods;
-        let ev = match msg {
+        match msg {
             WM_MOUSEMOVE => {
                 if !self.tracking {
-                    let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
+                    let mut t = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: self.hwnd,
+                        dwHoverTime: 0,
+                    };
                     unsafe {
                         let _ = TrackMouseEvent(&mut t);
                     }
                     self.tracking = true;
                 }
-                Event::PointerMoved(self.pos(lp))
+                let pos = self.pos(lp);
+                self.last_pos = pos;
+                // Coalesce consecutive pointer moves so high-polling mice don't queue stale moves.
+                if let Some(Event::PointerMoved(last)) = self.events.last_mut() {
+                    *last = pos;
+                } else {
+                    self.events.push(Event::PointerMoved(pos));
+                }
+                let more_input = unsafe { (GetQueueStatus(QS_INPUT) >> 16) != 0 };
+                if more_input {
+                    self.want_frame_paced();
+                    return (true, false);
+                }
+                self.want_frame_paced();
+                let ready_now = self.due.is_some_and(|d| d <= Instant::now());
+                return (true, ready_now);
             }
             WM_MOUSELEAVE => {
                 self.tracking = false;
-                Event::PointerGone
+                self.events.push(Event::PointerGone);
+                self.want_frame();
+                return (true, true);
+            }
+            WM_CAPTURECHANGED => {
+                if self.capture_count > 0 || self.held_primary || self.held_secondary {
+                    self.capture_count = 0;
+                    if self.held_primary {
+                        self.held_primary = false;
+                        self.events.push(Event::PointerButton {
+                            pos: self.last_pos,
+                            button: PointerButton::Primary,
+                            pressed: false,
+                            modifiers: mods,
+                        });
+                    }
+                    if self.held_secondary {
+                        self.held_secondary = false;
+                        self.events.push(Event::PointerButton {
+                            pos: self.last_pos,
+                            button: PointerButton::Secondary,
+                            pressed: false,
+                            modifiers: mods,
+                        });
+                    }
+                    self.events.push(Event::PointerGone);
+                    self.want_frame();
+                }
+                return (true, true);
             }
             WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP => {
                 let pressed = msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN;
+                let button = if msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP { PointerButton::Primary } else { PointerButton::Secondary };
+                let pos = self.pos(lp);
+                self.last_pos = pos;
+                if button == PointerButton::Primary {
+                    self.held_primary = pressed;
+                } else {
+                    self.held_secondary = pressed;
+                }
                 unsafe {
                     if pressed {
-                        SetCapture(self.hwnd);
+                        if self.capture_count == 0 {
+                            SetCapture(self.hwnd);
+                        }
+                        self.capture_count = self.capture_count.saturating_add(1);
                     } else {
-                        let _ = ReleaseCapture();
+                        self.capture_count = self.capture_count.saturating_sub(1);
+                        if self.capture_count == 0 {
+                            let _ = ReleaseCapture();
+                        }
                     }
                 }
-                let button = if msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP { PointerButton::Primary } else { PointerButton::Secondary };
-                Event::PointerButton { pos: self.pos(lp), button, pressed, modifiers: mods }
+                self.events.push(Event::PointerButton { pos, button, pressed, modifiers: mods });
+                self.want_frame();
+                return (true, true);
             }
-            WM_MOUSEWHEEL => {
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
                 let d = ((wp.0 >> 16) & 0xffff) as i16 as f32 / 120.0;
-                Event::MouseWheel {
+                let delta = if msg == WM_MOUSEWHEEL { Vec2::new(0.0, d * 50.0) } else { Vec2::new(-d * 50.0, 0.0) };
+                self.events.push(Event::MouseWheel {
                     unit: egui::MouseWheelUnit::Point,
-                    delta: Vec2::new(0.0, d * 50.0),
+                    delta,
                     phase: egui::TouchPhase::Move,
                     source: egui::MouseWheelSource::Wheel,
                     modifiers: mods,
-                }
+                });
+                self.want_frame();
+                return (true, true);
             }
             WM_CHAR => {
                 let c = char::from_u32(wp.0 as u32).unwrap_or('\0');
                 if c < ' ' || c == '\u{7f}' || mods.ctrl {
-                    return true;
+                    return (true, false);
                 }
-                Event::Text(c.to_string())
+                self.events.push(Event::Text(c.to_string()));
+                self.want_frame();
+                return (true, true);
             }
             WM_KEYDOWN | WM_KEYUP => {
                 let pressed = msg == WM_KEYDOWN;
@@ -288,49 +457,53 @@ impl Win {
                             self.events.push(Event::ModifiersChanged(mods));
                             self.want_frame();
                         }
-                        return false;
+                        return (false, false);
                     }
                 };
-                Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: mods }
+                self.events.push(Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: mods });
+                self.want_frame();
+                return (true, true);
             }
             WM_SETFOCUS | WM_KILLFOCUS => {
                 self.focused = msg == WM_SETFOCUS;
-                Event::WindowFocused(self.focused)
+                self.events.push(Event::WindowFocused(self.focused));
+                self.want_frame();
+                return (true, true);
             }
             WM_SIZE if !self.layered => {
                 self.client_size();
                 self.want_frame();
-                return true;
+                return (true, true);
             }
             WM_SETCURSOR => {
-                // only inside the client area; the frame keeps its own cursors
                 if (lp.0 & 0xffff) as u32 != HTCLIENT {
-                    return false;
+                    return (false, false);
                 }
                 let id = match self.cursor {
                     CursorIcon::PointingHand | CursorIcon::Grab | CursorIcon::Grabbing => IDC_HAND,
                     CursorIcon::Text => IDC_IBEAM,
+                    CursorIcon::ResizeNwSe => IDC_SIZENWSE,
+                    CursorIcon::ResizeHorizontal => IDC_SIZEWE,
+                    CursorIcon::ResizeVertical => IDC_SIZENS,
                     CursorIcon::Move | CursorIcon::AllScroll => IDC_SIZEALL,
                     _ => IDC_ARROW,
                 };
                 unsafe {
                     SetCursor(LoadCursorW(None, id).ok());
                 }
-                return true;
+                return (true, false);
             }
-            _ => return false,
-        };
-        self.events.push(ev);
-        self.want_frame();
-        true
+            _ => (false, false),
+        }
     }
 
-    /// Runs one egui pass with `ui` and draws the result. `ui` returns the
-    /// height its content needs (points); a layered window is cut to it and
-    /// placed where `place` says (screen pixels, given the height in pixels).
-    pub fn frame(&mut self, mut ui: impl FnMut(&mut egui::Ui) -> f32, place: impl FnOnce(u32) -> (i32, i32)) {
+    /// Runs one egui pass with `ui` and draws directly into the persistent DIB backbuffer.
+    pub fn frame(
+        &mut self,
+        mut ui: impl FnMut(&mut egui::Ui) -> f32,
+        place: impl FnOnce(u32) -> (i32, i32),
+    ) {
         let mut size = self.size_points();
-        // egui keeps tooltips inside this area, so it must end where the window is cut
         if let Some(h) = self.shown {
             size.y = size.y.min(h);
         }
@@ -346,85 +519,91 @@ impl Win {
             v.focused = Some(self.focused);
         }
         let mut content = size.y;
-        let out = self.ctx.run_ui(input, |root| content = ui(root));
-        self.raster.update(&out.textures_delta);
+        let mut out = self.ctx.run_ui(input, |root| content = ui(root));
+        self.raster.update(&mut out.textures_delta);
         self.cursor = out.platform_output.cursor_icon;
         for c in &out.platform_output.commands {
             if let egui::OutputCommand::CopyText(t) = c {
                 set_clipboard_text(t);
             }
         }
-        let prims = self.ctx.tessellate(out.shapes, out.pixels_per_point);
-        let fill = if self.layered { [0; 4] } else { BG_SETTINGS };
-        if self.canvas.w != self.w as usize || self.canvas.h != self.h as usize {
-            self.canvas = Canvas::new(self.w as usize, self.h as usize, fill);
+        let shown_h = if self.layered {
+            ((content * self.ppp).ceil() as u32).clamp(1, self.h)
         } else {
-            self.canvas.px.fill(fill);
+            self.h
+        };
+        // Keep the layered panel DIB at full room height so content height changes never reallocate it.
+        let alloc_w = self.w as usize;
+        let alloc_h = self.h as usize;
+        if self.dib.as_ref().is_none_or(|d| d.w != alloc_w || d.h != alloc_h) {
+            self.dib = Dib::new(alloc_w, alloc_h);
         }
-        self.raster.paint(&prims, out.pixels_per_point, &mut self.canvas);
-        let shown_h = if self.layered { ((content * self.ppp).ceil() as u32).clamp(1, self.h) } else { self.h };
+        if let Some(dib) = self.dib.as_mut() {
+            let fill = if self.layered { [0; 4] } else { BG_SETTINGS };
+            let dib_w = dib.w;
+            let active_h = (shown_h as usize).min(dib.h);
+            let active_px = &mut dib.pixels_mut()[..dib_w * active_h];
+            active_px.fill(fill);
+            let mut canvas = CanvasMut { w: dib_w, h: active_h, px: active_px };
+            self.raster.paint_shapes(&self.ctx, out.shapes, out.pixels_per_point, &mut canvas);
+        }
         let at = if self.layered { Some(place(shown_h)) } else { None };
         self.present(at, shown_h);
-        let delay = out.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.repaint_delay).unwrap_or(std::time::Duration::MAX);
-        self.due = if delay < std::time::Duration::from_secs(3600) {
-            Some(Instant::now() + delay.max(std::time::Duration::from_millis(16)))
+        self.last_present = Instant::now();
+        let delay = out
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.repaint_delay)
+            .unwrap_or(Duration::MAX);
+        self.due = if delay < Duration::from_secs(3600) {
+            Some(Instant::now() + delay.max(Duration::from_millis(8)))
         } else {
             None
         };
-        if self.layered && self.shown != Some(content) {
+        if self.layered {
+            let grew = self.shown.is_some_and(|prev| content > prev + 0.5);
             self.shown = Some(content);
-            self.want_frame();
+            if grew {
+                // Re-run right away so egui's screen_rect expands to the new height without waiting 1 s.
+                self.want_frame();
+            }
         }
     }
 
     fn present(&self, at: Option<(i32, i32)>, shown_h: u32) {
-        let (w, h) = (self.canvas.w as i32, (shown_h as i32).min(self.canvas.h as i32));
+        let Some(dib) = &self.dib else { return };
+        let (w, h) = (dib.w as i32, (shown_h as i32).min(dib.h as i32));
         unsafe {
-            let screen = GetDC(None);
-            let dc = CreateCompatibleDC(Some(screen));
-            let bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w,
-                    biHeight: -h,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-            if let Ok(bmp) = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
-                let dst = std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize);
-                for (d, s) in dst.chunks_exact_mut(4).zip(self.canvas.px.iter()) {
-                    d[0] = s[2];
-                    d[1] = s[1];
-                    d[2] = s[0];
-                    d[3] = s[3];
-                }
-                let old = SelectObject(dc, bmp.into());
-                if self.layered {
-                    let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
-                    let pos = at.map(|(x, y)| POINT { x, y });
-                    let _ = UpdateLayeredWindow(
-                        self.hwnd, Some(screen), pos.as_ref().map(|p| p as *const _), Some(&SIZE { cx: w, cy: h }), Some(dc),
-                        Some(&POINT { x: 0, y: 0 }), COLORREF(0), Some(&blend), ULW_ALPHA,
-                    );
-                } else {
-                    let wdc = GetDC(Some(self.hwnd));
-                    let _ = BitBlt(wdc, 0, 0, w, h, Some(dc), 0, 0, SRCCOPY);
-                    ReleaseDC(Some(self.hwnd), wdc);
-                }
-                SelectObject(dc, old);
-                let _ = DeleteObject(bmp.into());
+            if self.layered {
+                let screen = GetDC(None);
+                let blend = BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                };
+                let pos = at.map(|(x, y)| POINT { x, y });
+                let _ = UpdateLayeredWindow(
+                    self.hwnd,
+                    Some(screen),
+                    pos.as_ref().map(|p| p as *const _),
+                    Some(&SIZE { cx: w, cy: h }),
+                    Some(dib.dc),
+                    Some(&POINT { x: 0, y: 0 }),
+                    COLORREF(0),
+                    Some(&blend),
+                    ULW_ALPHA,
+                );
+                ReleaseDC(None, screen);
+            } else {
+                let wdc = GetDC(Some(self.hwnd));
+                let _ = BitBlt(wdc, 0, 0, w, h, Some(dib.dc), 0, 0, SRCCOPY);
+                ReleaseDC(Some(self.hwnd), wdc);
             }
-            let _ = DeleteDC(dc);
-            ReleaseDC(None, screen);
         }
     }
 
-    /// Repaints a normal window from the last frame (WM_PAINT).
+    /// Repaints a normal window from the persistent DIB backbuffer (WM_PAINT).
     pub fn paint_again(&self) {
         unsafe {
             let mut ps = PAINTSTRUCT::default();
@@ -436,10 +615,12 @@ impl Win {
         }
     }
 
-    pub fn destroy(&self) {
+    /// Destroys the Win32 window and returns its warm `egui::Context` + `Raster` for reuse.
+    pub fn destroy_into_warm(self) -> WarmUi {
         unsafe {
             let _ = DestroyWindow(self.hwnd);
         }
+        WarmUi { ctx: self.ctx, raster: self.raster }
     }
 }
 

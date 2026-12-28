@@ -1,7 +1,8 @@
 //! Numbers for the panel: periods, trend bars, activity grid.
 
 use crate::history::{Agg, Day, Days};
-use crate::usage::{LimitWindow, N, PROVIDER_IDS};
+use crate::providers::{self, N};
+use crate::usage::LimitWindow;
 use chrono::{Datelike, Local, NaiveDate};
 use std::collections::HashMap;
 
@@ -20,6 +21,10 @@ pub struct Prov {
     pub plan: String,
     pub error: Option<String>,
     pub limits: Vec<LimitWindow>,
+    pub observed: i64,
+    /// True when showing persisted cached limits before a fresh fetch this session.
+    pub cached: bool,
+    pub refreshing: bool,
 }
 
 #[derive(Clone, Default)]
@@ -85,16 +90,12 @@ pub struct Snapshot {
     pub periods: [Period; 4],
     pub activity: Activity,
     pub history: HistInfo,
-    pub claude_observed: i64,
-    pub claude_error: Option<String>,
-    pub agy_observed: i64,
-    pub agy_error: Option<String>,
     pub prices_updated: String,
     pub prices_missing: bool,
 }
 
-pub fn pid(p: &str) -> usize {
-    PROVIDER_IDS.iter().position(|x| *x == p).unwrap_or(0)
+pub fn pid(p: &str) -> Option<usize> {
+    providers::by_id(p)
 }
 
 fn date(s: &str) -> Option<NaiveDate> {
@@ -104,7 +105,7 @@ fn date(s: &str) -> Option<NaiveDate> {
 pub fn day_cost(day: Option<&Day>, enabled: &[bool; N]) -> [f64; N] {
     let mut out = [0f64; N];
     for ((p, _, _), a) in day.into_iter().flatten() {
-        let i = pid(p);
+        let Some(i) = pid(p) else { continue };
         if enabled[i] {
             out[i] += a.cost;
         }
@@ -122,7 +123,7 @@ pub fn period(days: &Days, from: Option<NaiveDate>, enabled: &[bool; N], trend: 
             continue;
         }
         for ((prov, m, j), a) in day {
-            let i = pid(prov);
+            let Some(i) = pid(prov) else { continue };
             if !enabled[i] {
                 continue;
             }
@@ -139,7 +140,7 @@ pub fn period(days: &Days, from: Option<NaiveDate>, enabled: &[bool; N], trend: 
     p.cache_pct = if p.tokens > 0 { cached as f64 / p.tokens as f64 * 100.0 } else { 0.0 };
     let top = |mut v: Vec<(Row, Agg)>| -> Vec<Row> {
         v.sort_by(|a, b| b.1.cost.total_cmp(&a.1.cost).then(b.1.tokens().cmp(&a.1.tokens())));
-        v.into_iter().take(5).map(|(mut r, a)| {
+        v.into_iter().take(10).map(|(mut r, a)| {
             r.cost = a.cost;
             r
         }).collect()
@@ -224,5 +225,19 @@ pub fn activity(days: &Days, enabled: &[bool; N]) -> Activity {
         since: days.iter().find(|(_, d)| day_cost(Some(d), enabled).iter().sum::<f64>() > 0.0).and_then(|(k, _)| date(k)),
         days: grid,
         first_day: first,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_provider_id_does_not_leak_into_claude() {
+        let mut day = Day::new();
+        day.insert(("unknown-future".into(), "foo".into(), "proj".into()), Agg { input: 100, output: 50, cache_read: 0, cache_write: 0, cost: 9.99 });
+        let enabled = [true; N];
+        let costs = day_cost(Some(&day), &enabled);
+        assert_eq!(costs, [0.0; N]);
     }
 }

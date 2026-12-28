@@ -1,26 +1,19 @@
-//! Reads the usage logs that Claude Code, Codex and OpenCode write locally.
+//! Reads local usage logs for all supported coding harnesses.
 //!
-//! Files are read incrementally: only appended lines are parsed on each poll.
-//! Each response is priced when it is read and added to daily totals, so no
-//! single log entry is kept in memory.
+//! JSONL files are read incrementally in 256 KB blocks. Each response is priced
+//! when read and added to daily totals, so no single log entry is kept in memory.
 
 use crate::history::{Day, Days};
 use crate::prices::Prices;
+pub use crate::providers::{ANTIGRAVITY, CLAUDE, CODEX, COPILOT, CURSOR, FX, KIRO, MUSE, N, OPENCODE, PI};
+use crate::providers;
 use chrono::{DateTime, Local, TimeZone, Timelike};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::hash::{Hash, Hasher};
 use std::fs::File;
+use std::hash::{Hash, Hasher};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-
-pub const CLAUDE: u8 = 0;
-pub const CODEX: u8 = 1;
-pub const OPENCODE: u8 = 2;
-pub const ANTIGRAVITY: u8 = 3;
-/// Number of providers.
-pub const N: usize = 4;
-pub const PROVIDER_IDS: [&str; N] = ["claude", "codex", "opencode", "antigravity"];
 
 /// Days in the activity grid: 13 weeks.
 pub const HISTORY_DAYS: i64 = 91;
@@ -70,7 +63,7 @@ pub struct Turn {
     pub cost: f64,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct LimitWindow {
     pub label: &'static str,
     pub group: Option<&'static str>,
@@ -84,6 +77,14 @@ pub struct CodexLimits {
     pub windows: Vec<LimitWindow>,
     pub plan: String,
     pub observed: i64,
+}
+
+/// Summary of a single scanner poll.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PollOutcome {
+    pub changed: bool,
+    /// Newest log record timestamp observed per provider during this poll.
+    pub latest_ts: [i64; N],
 }
 
 /// What one response added, so a later copy of it can replace it.
@@ -103,6 +104,11 @@ struct CodexFile {
     project: String,
     model: String,
     last_total: u64,
+}
+
+#[derive(Default)]
+struct PiFile {
+    project: String,
 }
 
 /// Daily totals plus cost per hour (for today's trend).
@@ -142,6 +148,7 @@ pub struct Scanner {
     claude_projects: HashMap<String, String>,
     codex_files: HashMap<PathBuf, CodexFile>,
     pub codex_limits: CodexLimits,
+    pi_files: HashMap<PathBuf, PiFile>,
     opencode_stamp: Option<std::time::SystemTime>,
     opencode: Totals,
     opencode_turns: Vec<Turn>,
@@ -149,6 +156,12 @@ pub struct Scanner {
     agy_convs: HashMap<PathBuf, (Option<std::time::SystemTime>, crate::agy::Conv)>,
     agy: Totals,
     agy_turns: Vec<Turn>,
+    /// newest record timestamp observed per provider during the active poll
+    poll_latest: [i64; N],
+    /// cached slow-path detection (PATH / config file scans), refreshed every 60s
+    detect_checked: Option<std::time::Instant>,
+    cached_pi_dir: Option<PathBuf>,
+    cached_path_found: [bool; N],
     pub found: [bool; N],
 }
 
@@ -192,6 +205,9 @@ pub fn pretty_model(m: &str) -> String {
     if let Some(rest) = m.strip_prefix("gemini-") {
         return format!("Gemini {}", rest.split('-').map(capitalize).collect::<Vec<_>>().join(" "));
     }
+    if let Some(rest) = m.strip_prefix("grok-") {
+        return format!("Grok {}", rest.split('-').map(capitalize).collect::<Vec<_>>().join(" "));
+    }
     if m.is_empty() { "Unknown".into() } else { m.to_string() }
 }
 
@@ -215,12 +231,24 @@ fn price(prices: &mut Prices, model: &str, t: &Tokens) -> f64 {
     }
 }
 
-/// Calls `f` for each new complete line of a file since the last read.
-/// Reads in blocks, so a large log never sits in memory as a whole.
-/// All `.jsonl` files below `root` with their sizes, sorted by path. On Windows
-/// the directory listing already carries the size, so this costs no extra calls per file.
-fn jsonl_files(root: &Path) -> Vec<(PathBuf, u64)> {
+fn exe_on_path(names: &[&str]) -> bool {
+    let Some(path) = std::env::var_os("PATH") else { return false };
+    for dir in std::env::split_paths(&path) {
+        for name in names {
+            if dir.join(name).is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// All `.jsonl` files (or a named file) below `root` with their sizes, sorted by path.
+fn jsonl_files_named(root: &Path, exact_name: Option<&str>) -> Vec<(PathBuf, u64)> {
     let mut out = vec![];
+    if !root.exists() {
+        return out;
+    }
     let mut dirs = vec![root.to_path_buf()];
     while let Some(dir) = dirs.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
@@ -229,13 +257,23 @@ fn jsonl_files(root: &Path) -> Vec<(PathBuf, u64)> {
             let path = e.path();
             if m.is_dir() {
                 dirs.push(path);
-            } else if path.extension().is_some_and(|x| x == "jsonl") {
-                out.push((path, m.len()));
+            } else {
+                let matches = match exact_name {
+                    Some(name) => path.file_name().is_some_and(|n| n == name),
+                    None => path.extension().is_some_and(|x| x == "jsonl"),
+                };
+                if matches {
+                    out.push((path, m.len()));
+                }
             }
         }
     }
     out.sort();
     out
+}
+
+fn jsonl_files(root: &Path) -> Vec<(PathBuf, u64)> {
+    jsonl_files_named(root, None)
 }
 
 fn read_new(tails: &mut HashMap<PathBuf, u64>, path: &Path, len: u64, mut f: impl FnMut(Value)) -> bool {
@@ -272,6 +310,16 @@ fn read_new(tails: &mut HashMap<PathBuf, u64>, path: &Path, len: u64, mut f: imp
     read_any
 }
 
+fn expand_home(raw: &str, home: &Path) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        home.join(rest)
+    } else if raw == "~" {
+        home.to_path_buf()
+    } else {
+        PathBuf::from(raw)
+    }
+}
+
 impl Scanner {
     pub fn new(prices: Prices) -> Scanner {
         Scanner {
@@ -287,22 +335,50 @@ impl Scanner {
             claude_projects: HashMap::new(),
             codex_files: HashMap::new(),
             codex_limits: CodexLimits::default(),
+            pi_files: HashMap::new(),
             opencode_stamp: None,
             opencode: Totals::default(),
             opencode_turns: Vec::new(),
             agy_convs: HashMap::new(),
             agy: Totals::default(),
             agy_turns: Vec::new(),
+            poll_latest: [0; N],
+            detect_checked: None,
+            cached_pi_dir: None,
+            cached_path_found: [false; N],
             found: [false; N],
         }
+    }
+
+    fn refresh_slow_detection(&mut self) {
+        if self.detect_checked.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(60)) {
+            return;
+        }
+        self.detect_checked = Some(std::time::Instant::now());
+        self.cached_pi_dir = Some(self.resolve_pi_sessions_dir());
+        self.cached_path_found[MUSE as usize] = exe_on_path(&["muse.exe", "muse.cmd", "muse"]);
+        self.cached_path_found[COPILOT as usize] = exe_on_path(&["copilot.exe", "copilot.cmd", "copilot"]);
+        self.cached_path_found[CURSOR as usize] = exe_on_path(&["grok-build.exe", "grok-build.cmd"]);
+        self.cached_path_found[KIRO as usize] = exe_on_path(&["kiro-cli.exe", "kiro-cli.cmd", "kiro-cli"]);
     }
 
     pub fn prices(&self) -> &Prices {
         &self.prices
     }
 
-    /// Polls all providers. Returns true if any log data or availability changed.
-    pub fn poll(&mut self) -> bool {
+    fn note_ts(&mut self, provider: u8, ts: i64) {
+        if ts > 0 {
+            let slot = &mut self.poll_latest[provider as usize];
+            if ts > *slot {
+                *slot = ts;
+            }
+        }
+    }
+
+    /// Polls all providers. Returns whether any data changed and the newest timestamp seen per provider.
+    pub fn poll(&mut self) -> PollOutcome {
+        self.poll_latest = [0; N];
+        self.refresh_slow_detection();
         let mut changed = false;
         changed |= self.poll_claude();
         changed |= self.poll_codex();
@@ -311,13 +387,18 @@ impl Scanner {
             Err(e) => eprintln!("opencode: {e}"),
         }
         changed |= self.poll_agy();
+        changed |= self.poll_muse();
+        changed |= self.poll_copilot();
+        changed |= self.poll_pi();
+        changed |= self.detect_others();
+
         // forget finished sessions after a day
         let old = now_ms() - 86_400_000;
         self.turns.retain(|_, t| t.working || t.last_write > old);
         self.open_tools.retain(|_, ts| *ts > old);
         let keep = Local::now().date_naive().pred_opt().map(|d| d.to_string()).unwrap_or_default();
         self.totals.hours.retain(|d, _| *d >= keep);
-        changed
+        PollOutcome { changed, latest_ts: self.poll_latest }
     }
 
     /// Agents count as busy until this time. Wider than the live turns: it also
@@ -370,14 +451,27 @@ impl Scanner {
         }
     }
 
-    fn usage(&mut self, provider: u8, id: Option<&str>, ts: i64, model: &str, project: &str, session: &str, tok: Tokens) {
+    fn usage(
+        &mut self,
+        provider: u8,
+        id: Option<&str>,
+        ts: i64,
+        model: &str,
+        project: &str,
+        session: &str,
+        tok: Tokens,
+        reported_cost: Option<f64>,
+    ) {
         let Some((day, hour)) = day_hour(ts) else { return };
-        let cost = price(&mut self.prices, model, &tok);
+        self.note_ts(provider, ts);
+        let cost = reported_cost
+            .filter(|c| c.is_finite() && *c > 0.0)
+            .unwrap_or_else(|| price(&mut self.prices, model, &tok));
         let c = Contrib {
             id: id.unwrap_or("").to_string(),
             day,
             hour,
-            key: (PROVIDER_IDS[provider as usize].to_string(), pretty_model(model), project.to_string()),
+            key: (providers::id(provider).to_string(), pretty_model(model), project.to_string()),
             tok,
             cost,
             session: session.to_string(),
@@ -408,12 +502,17 @@ impl Scanner {
         }
     }
 
+    fn set_found(&mut self, provider: u8, found: bool) -> bool {
+        let slot = &mut self.found[provider as usize];
+        let changed = *slot != found;
+        *slot = found;
+        changed
+    }
+
     // ---------------- Claude Code ----------------
     fn poll_claude(&mut self) -> bool {
         let root = self.home.join(".claude").join("projects");
-        let found = root.exists();
-        let mut changed = self.found[CLAUDE as usize] != found;
-        self.found[CLAUDE as usize] = found;
+        let mut changed = self.set_found(CLAUDE, root.exists());
         for (path, len) in jsonl_files(&root) {
             // top level: projects/<project>/<session>.jsonl ; deeper = subagents of that session
             let top = path.parent().and_then(|p| p.parent()) == Some(root.as_path());
@@ -451,6 +550,7 @@ impl Scanner {
         let sidechain = rec["isSidechain"].as_bool().unwrap_or(false);
         if matches!(kind, "user" | "assistant") {
             self.last_activity = self.last_activity.max(ts);
+            self.note_ts(CLAUDE, ts);
             for part in rec["message"]["content"].as_array().into_iter().flatten() {
                 if let Some(id) = part["id"].as_str().filter(|_| part["type"] == "tool_use") {
                     self.open_tools.insert(id.to_string(), ts);
@@ -481,7 +581,7 @@ impl Scanner {
                         cache_write: u(&usage["cache_creation_input_tokens"]).saturating_sub(long),
                         cache_write_long: long,
                     };
-                    self.usage(CLAUDE, Some(id), ts, model, &project, key, tok);
+                    self.usage(CLAUDE, Some(id), ts, model, &project, key, tok, None);
                 }
             }
             // headless runs (claude -p) end without a turn_duration record
@@ -541,12 +641,11 @@ impl Scanner {
         }
     }
 
-    // ---------------- Codex ----------------
+    // ---------------- Codex CLI ----------------
     fn poll_codex(&mut self) -> bool {
         let root = self.home.join(".codex").join("sessions");
-        let found = self.home.join(".codex").exists();
-        let mut changed = self.found[CODEX as usize] != found;
-        self.found[CODEX as usize] = found;
+        let found = root.exists() || self.home.join(".codex").join("auth.json").exists();
+        let mut changed = self.set_found(CODEX, found);
         for (path, len) in jsonl_files(&root) {
             let key = format!("codex:{}", path.display());
             let mut tails = std::mem::take(&mut self.tails);
@@ -569,6 +668,7 @@ impl Scanner {
             }
             "event_msg" => {
                 let (project, model) = (st.project.clone(), st.model.clone());
+                self.note_ts(CODEX, ts);
                 if let Some(t) = self.turns.get_mut(key) {
                     t.last_write = t.last_write.max(ts);
                 }
@@ -611,7 +711,7 @@ impl Scanner {
                                 cache_write_long: 0,
                             };
                             if tok.total() > 0 {
-                                self.usage(CODEX, None, ts, &model, &project, key, tok);
+                                self.usage(CODEX, None, ts, &model, &project, key, tok, None);
                             }
                         }
                         self.codex_rate_limits(&p["rate_limits"], ts);
@@ -659,8 +759,7 @@ impl Scanner {
         let dir = self.home.join(".local/share/opencode");
         let db = dir.join("opencode.db");
         let found = db.exists();
-        let found_changed = self.found[OPENCODE as usize] != found;
-        self.found[OPENCODE as usize] = found;
+        let found_changed = self.set_found(OPENCODE, found);
         if !found {
             return Ok(found_changed);
         }
@@ -697,6 +796,7 @@ impl Scanner {
                 continue;
             }
             let ts = m["time"]["created"].as_i64().unwrap_or(0);
+            self.note_ts(OPENCODE, ts);
             let Some((day, hour)) = day_hour(ts) else { continue };
             // OpenCode writes its own cost; free models report 0
             let cost = m["cost"].as_f64().unwrap_or(0.0);
@@ -744,12 +844,11 @@ impl Scanner {
         Ok(true)
     }
 
+    // ---------------- Antigravity ----------------
     /// Antigravity CLI: re-reads a conversation file when it changed.
     fn poll_agy(&mut self) -> bool {
         let root = self.home.join(".gemini").join("antigravity-cli");
-        let found = root.exists();
-        let found_changed = self.found[ANTIGRAVITY as usize] != found;
-        self.found[ANTIGRAVITY as usize] = found;
+        let found_changed = self.set_found(ANTIGRAVITY, root.exists());
         let Ok(entries) = std::fs::read_dir(root.join("conversations")) else { return found_changed };
         let stamp = |p: &Path| {
             let m = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
@@ -770,6 +869,7 @@ impl Scanner {
             }
             match crate::agy::read(&path) {
                 Ok(conv) => {
+                    self.note_ts(ANTIGRAVITY, conv.last_ts);
                     self.agy_convs.insert(path, (s, conv));
                     changed = true;
                 }
@@ -826,6 +926,250 @@ impl Scanner {
         self.agy_turns = turns;
         true
     }
+
+    // ---------------- Muse Code ----------------
+    fn muse_sessions_dir(&self) -> PathBuf {
+        if let Ok(dir) = std::env::var("MUSE_SESSIONS") {
+            let trimmed = dir.trim();
+            if !trimmed.is_empty() {
+                return expand_home(trimmed, &self.home);
+            }
+        }
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+            let trimmed = xdg.trim();
+            if !trimmed.is_empty() {
+                return expand_home(trimmed, &self.home).join("muse").join("sessions");
+            }
+        }
+        self.home.join(".local").join("share").join("muse").join("sessions")
+    }
+
+    fn poll_muse(&mut self) -> bool {
+        let root = self.muse_sessions_dir();
+        let found = root.exists() || self.cached_path_found[MUSE as usize];
+        let mut changed = self.set_found(MUSE, found);
+        for (path, len) in jsonl_files_named(&root, Some("session.jsonl")) {
+            let key = format!("muse:{}", path.display());
+            let mut tails = std::mem::take(&mut self.tails);
+            changed |= read_new(&mut tails, &path, len, |rec| self.muse_record(&rec, &key));
+            self.tails = tails;
+        }
+        changed
+    }
+
+    fn muse_record(&mut self, rec: &Value, key: &str) {
+        if rec["record_type"] != "event" || rec["payload_type"] != "runtime.session" {
+            return;
+        }
+        let event = &rec["payload"]["event"];
+        let kind = event["kind"].as_str().unwrap_or("");
+        if !matches!(kind, "model_completed" | "automated_review_completed") {
+            return;
+        }
+        let Some(recorded_us) = rec["recorded_at"].as_i64() else { return };
+        if recorded_us < 0 {
+            return;
+        }
+        let ts = recorded_us / 1_000;
+        let model = event["model"]
+            .as_str()
+            .or_else(|| event["model"]["model_id"].as_str())
+            .unwrap_or("");
+        if model.is_empty() {
+            return;
+        }
+        let usage = &event["usage"];
+        let input = u(&usage["input_tokens"]);
+        let cache_read = input.min(
+            usage["cache_read_tokens"]
+                .as_u64()
+                .or_else(|| usage["cached_input_tokens"].as_u64())
+                .or_else(|| usage["cached_tokens"].as_u64())
+                .unwrap_or(0),
+        );
+        let cache_write = input.saturating_sub(cache_read).min(u(&usage["cache_write_tokens"]));
+        let tok = Tokens {
+            input: input.saturating_sub(cache_read + cache_write),
+            output: u(&usage["output_tokens"]),
+            cache_read,
+            cache_write,
+            cache_write_long: 0,
+        };
+        if tok.total() == 0 {
+            return;
+        }
+        let dedupe_id = rec["payload"]["source_run_record_id"]
+            .as_str()
+            .or_else(|| rec["id"].as_str())
+            .map(|id| format!("muse:{kind}:{id}"));
+        self.usage(MUSE, dedupe_id.as_deref(), ts, model, "", key, tok, None);
+    }
+
+    // ---------------- GitHub Copilot ----------------
+    fn copilot_sessions_dir(&self) -> PathBuf {
+        let base = std::env::var("COPILOT_HOME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| expand_home(s.trim(), &self.home))
+            .unwrap_or_else(|| self.home.join(".copilot"));
+        base.join("session-state")
+    }
+
+    fn poll_copilot(&mut self) -> bool {
+        let root = self.copilot_sessions_dir();
+        let found = root.exists() || self.cached_path_found[COPILOT as usize];
+        let mut changed = self.set_found(COPILOT, found);
+        for (path, len) in jsonl_files_named(&root, Some("events.jsonl")) {
+            let key = format!("copilot:{}", path.display());
+            let mut tails = std::mem::take(&mut self.tails);
+            changed |= read_new(&mut tails, &path, len, |rec| self.copilot_record(&rec, &key));
+            self.tails = tails;
+        }
+        changed
+    }
+
+    fn copilot_record(&mut self, rec: &Value, key: &str) {
+        if rec["type"] != "session.usage_record" {
+            return;
+        }
+        let ts = iso_ms(rec["timestamp"].as_str());
+        if ts == 0 {
+            return;
+        }
+        let usage = &rec["data"]["usage"];
+        let model = usage["model"].as_str().map(str::trim).unwrap_or("");
+        if model.is_empty() {
+            return;
+        }
+        // Copilot includes both cache counters in input
+        let input = u(&usage["inputTokens"]);
+        let cache_read = input.min(u(&usage["cacheReadTokens"]));
+        let cache_write = input.saturating_sub(cache_read).min(u(&usage["cacheWriteTokens"]));
+        let tok = Tokens {
+            input: input.saturating_sub(cache_read + cache_write),
+            output: u(&usage["outputTokens"]),
+            cache_read,
+            cache_write,
+            cache_write_long: 0,
+        };
+        if tok.total() == 0 {
+            return;
+        }
+        let dedupe_id = rec["id"].as_str().map(|id| format!("copilot:{id}"));
+        self.usage(COPILOT, dedupe_id.as_deref(), ts, model, "", key, tok, None);
+    }
+
+    // ---------------- Pi ----------------
+    fn resolve_pi_sessions_dir(&self) -> PathBuf {
+        if let Ok(dir) = std::env::var("PI_CODING_AGENT_SESSION_DIR") {
+            let trimmed = dir.trim();
+            if !trimmed.is_empty() {
+                return expand_home(trimmed, &self.home);
+            }
+        }
+        let agent_dir = std::env::var("PI_CODING_AGENT_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| expand_home(s.trim(), &self.home))
+            .unwrap_or_else(|| self.home.join(".pi").join("agent"));
+        if let Ok(raw) = std::fs::read_to_string(agent_dir.join("settings.json")) {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                if let Some(cfg) = v["sessionDir"].as_str().filter(|s| !s.trim().is_empty()) {
+                    let expanded = expand_home(cfg.trim(), &self.home);
+                    if expanded.is_absolute() {
+                        return expanded;
+                    }
+                }
+            }
+        }
+        agent_dir.join("sessions")
+    }
+
+    fn poll_pi(&mut self) -> bool {
+        let root = self.cached_pi_dir.clone().unwrap_or_else(|| self.resolve_pi_sessions_dir());
+        let found = root.exists() || self.home.join(".pi").join("agent").exists();
+        let mut changed = self.set_found(PI, found);
+        for (path, len) in jsonl_files(&root) {
+            let key = format!("pi:{}", path.display());
+            let mut tails = std::mem::take(&mut self.tails);
+            changed |= read_new(&mut tails, &path, len, |rec| self.pi_record(&rec, &path, &key));
+            self.tails = tails;
+        }
+        changed
+    }
+
+    fn pi_record(&mut self, rec: &Value, path: &Path, key: &str) {
+        let kind = rec["type"].as_str().unwrap_or("");
+        if kind == "session" {
+            let st = self.pi_files.entry(path.to_path_buf()).or_default();
+            if let Some(cwd) = rec["cwd"].as_str() {
+                st.project = basename(cwd);
+            }
+            return;
+        }
+        let ts = iso_ms(rec["timestamp"].as_str());
+        if ts == 0 {
+            return;
+        }
+        let source = if kind == "message" {
+            let msg = &rec["message"];
+            if !matches!(msg["role"].as_str(), Some("assistant" | "toolResult")) {
+                return;
+            }
+            msg
+        } else if matches!(kind, "usage" | "compaction" | "branch_summary") {
+            rec
+        } else {
+            return;
+        };
+        if source["provider"].as_str() == Some("faux") {
+            return;
+        }
+        let usage = &source["usage"];
+        if !usage.is_object() {
+            return;
+        }
+        let cache_write_total = u(&usage["cacheWrite"]);
+        let cache_write_long = cache_write_total.min(u(&usage["cacheWrite1h"]));
+        let tok = Tokens {
+            input: u(&usage["input"]),
+            output: u(&usage["output"]),
+            cache_read: u(&usage["cacheRead"]),
+            cache_write: cache_write_total.saturating_sub(cache_write_long),
+            cache_write_long,
+        };
+        let reported_cost = usage["cost"]["total"].as_f64().filter(|c| c.is_finite() && *c > 0.0);
+        if tok.total() == 0 && reported_cost.is_none() {
+            return;
+        }
+        let model = source["responseModel"]
+            .as_str()
+            .or_else(|| source["model"].as_str())
+            .unwrap_or("Tools/summaries");
+        let project = self.pi_files.get(path).map(|s| s.project.clone()).unwrap_or_default();
+        let dedupe_id = rec["id"].as_str().map(|id| format!("pi:{id}:{ts}:{model}"));
+        self.usage(PI, dedupe_id.as_deref(), ts, model, &project, key, tok, reported_cost);
+    }
+
+    // ---------------- Detection-only T3 Code harnesses ----------------
+    fn detect_others(&mut self) -> bool {
+        let mut changed = false;
+        // Avoid false-positives from Cursor IDE (~/.cursor/auth.json) or npm's `fx` JSON viewer.
+        let cursor_found = self.home.join(".grok-build").exists()
+            || self.home.join(".cursor").join("cli-config.json").exists()
+            || self.cached_path_found[CURSOR as usize];
+        changed |= self.set_found(CURSOR, cursor_found);
+
+        let kiro_found = self.home.join(".kiro").join("agents").exists()
+            || self.home.join(".kiro").join("settings").exists()
+            || self.cached_path_found[KIRO as usize];
+        changed |= self.set_found(KIRO, kiro_found);
+
+        let fx_found = self.home.join(".fx").join("sessions").exists()
+            || self.home.join(".fx").join("config.json").exists();
+        changed |= self.set_found(FX, fx_found);
+        changed
+    }
 }
 
 #[cfg(test)]
@@ -844,19 +1188,96 @@ mod tests {
         let mut sc = Scanner::new(Prices::default());
         let tool = |ts, id: &str| json!({"type": "assistant", "timestamp": at(ts), "message": {"content": [{"type": "tool_use", "id": id}]}});
         let result = |ts, id: &str| json!({"type": "user", "timestamp": at(ts), "message": {"content": [{"type": "tool_result", "tool_use_id": id}]}});
-        // two tools at once, without a turn that counts as working
         sc.claude_record(&tool(t, "a"), true, "k");
         sc.claude_record(&tool(t + min, "b"), true, "k");
         sc.claude_record(&result(t + 2 * min, "a"), true, "k");
         assert_eq!(sc.busy_until(), t + min + TOOL_MS);
         sc.claude_record(&result(t + 3 * min, "b"), true, "k");
         assert_eq!(sc.busy_until(), t + 3 * min + QUIET_MS);
-        // a subagent
         let sub = json!({"type": "assistant", "isSidechain": true, "timestamp": at(t + 8 * min), "message": {"content": [{"type": "text", "text": "x"}]}});
         sc.claude_record(&sub, false, "k");
         assert_eq!(sc.busy_until(), t + 8 * min + QUIET_MS);
-        // titles and summaries are no work
         sc.claude_record(&json!({"type": "summary", "timestamp": at(t + 9 * min)}), true, "k");
         assert_eq!(sc.busy_until(), t + 8 * min + QUIET_MS);
+    }
+
+    #[test]
+    fn parses_pi_copilot_and_muse_usage_records() {
+        let t = 1_790_000_000_000i64;
+        let mut sc = Scanner::new(Prices::default());
+        let p = PathBuf::from("session.jsonl");
+        sc.pi_record(
+            &json!({
+                "type": "message",
+                "id": "m1",
+                "timestamp": at(t),
+                "message": {
+                    "role": "assistant",
+                    "provider": "anthropic",
+                    "model": "claude-opus-5-5",
+                    "usage": { "input": 100, "output": 50, "cacheRead": 200, "cacheWrite": 20, "cost": { "total": 0.42 } }
+                }
+            }),
+            &p,
+            "pi:test",
+        );
+        // duplicate should be ignored
+        sc.pi_record(
+            &json!({
+                "type": "message",
+                "id": "m1",
+                "timestamp": at(t),
+                "message": {
+                    "role": "assistant",
+                    "provider": "anthropic",
+                    "model": "claude-opus-5-5",
+                    "usage": { "input": 100, "output": 50, "cacheRead": 200, "cacheWrite": 20, "cost": { "total": 0.42 } }
+                }
+            }),
+            &p,
+            "pi:test",
+        );
+        sc.copilot_record(
+            &json!({
+                "type": "session.usage_record",
+                "id": "c1",
+                "timestamp": at(t),
+                "data": { "usage": { "accounting": { "sourceSessionId": "s1" }, "model": "gpt-5", "inputTokens": 500, "outputTokens": 100, "cacheReadTokens": 300, "cacheWriteTokens": 50 } }
+            }),
+            "copilot:test",
+        );
+        sc.muse_record(
+            &json!({
+                "schema_version": 1,
+                "record_type": "event",
+                "payload_type": "runtime.session",
+                "payload_schema_version": 1,
+                "id": "e1",
+                "recorded_at": t * 1000,
+                "stream": { "kind": "session", "id": "ms1" },
+                "payload": {
+                    "source_run_record_id": "run1",
+                    "event": {
+                        "kind": "model_completed",
+                        "model": "muse-large",
+                        "usage": { "input_tokens": 400, "output_tokens": 80, "cache_read_tokens": 100 }
+                    }
+                }
+            }),
+            "muse:test",
+        );
+
+        let days = sc.days();
+        assert_eq!(days.len(), 1);
+        let day = days.values().next().unwrap();
+        let pi_agg = day.get(&("pi".into(), "Opus 5.5".into(), "".into())).unwrap();
+        assert_eq!(pi_agg.tokens(), 370);
+        assert!((pi_agg.cost - 0.42).abs() < 1e-6);
+
+        let copilot_agg = day.get(&("copilot".into(), "GPT-5".into(), "".into())).unwrap();
+        assert_eq!((copilot_agg.input, copilot_agg.cache_read, copilot_agg.cache_write, copilot_agg.output), (150, 300, 50, 100));
+
+        let muse_agg = day.get(&("muse".into(), "muse-large".into(), "".into())).unwrap();
+        assert_eq!((muse_agg.input, muse_agg.cache_read, muse_agg.output), (300, 100, 80));
     }
 }

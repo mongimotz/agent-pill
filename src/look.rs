@@ -1,23 +1,44 @@
-//! Shared look: colours, number formats, limit helpers, logos and icons.
+//! Shared look: design tokens (spacing & concentric corner radii), colours,
+//! number formats, limit helpers, logos and icons.
 
+use crate::providers::{self, N};
 use crate::settings::Settings;
-use crate::usage::{LimitWindow, N};
+use crate::usage::LimitWindow;
 use egui::epaint::{CircleShape, PathShape, PathStroke};
 use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, Vec2};
+
+// ---------------------------------------------------------------- spacing & radius tokens (pt)
+// Concentric rule: R_inner = R_outer - pad.
+pub const PANEL_PAD: f32 = 12.0;
+pub const GRID_GAP: f32 = 10.0;
+pub const CARD_PAD_X: f32 = 14.0;
+pub const CARD_PAD_Y: f32 = 12.0;
+
+pub const R_PANEL: f32 = 26.0;         // outer panel & Settings island preview (14 + 12)
+pub const R_CARD: f32 = 14.0;          // panel cards, preview tiles, Settings groups
+pub const R_MENU: f32 = 10.0;          // popup menus
+pub const R_MENU_ITEM: f32 = 6.0;      // menu hover item (10 - 4)
+pub const R_CONTROL: f32 = 8.0;        // buttons, inputs, tracks, icon tiles
+pub const R_CONTROL_INNER: f32 = 6.0;  // segmented / awake thumb (8 - 2)
+pub const R_CELL: f32 = 2.5;           // activity heatmap cells
+
+// ---------------------------------------------------------------- colours
 
 pub const TEXT: Color32 = Color32::from_rgb(0xf2, 0xf2, 0xf3);
 pub const DIM: Color32 = Color32::from_rgb(0x8e, 0x8e, 0x93);
 pub const CARD: Color32 = Color32::from_rgb(0x16, 0x16, 0x18);
 pub const TRACK: Color32 = Color32::from_rgb(0x2a, 0x2a, 0x2d);
+pub const BORDER: Color32 = Color32::from_rgb(0x28, 0x28, 0x2b);
 pub const WARN: Color32 = Color32::from_rgb(0xff, 0xb0, 0x20);
 pub const BLUE: Color32 = Color32::from_rgb(0x0a, 0x84, 0xff);
-pub const PROVIDER: [Color32; N] = [
-    Color32::from_rgb(0xd9, 0x77, 0x57),
-    Color32::from_rgb(0x7f, 0x8c, 0xff),
-    Color32::from_rgb(0x3f, 0xb6, 0xa8),
-    Color32::from_rgb(0xd0, 0x7c, 0xe0),
-];
-pub const NAMES: [&str; N] = ["Claude", "Codex", "OpenCode", "Antigravity"];
+
+pub fn provider_color(p: u8) -> Color32 {
+    providers::color(p)
+}
+
+pub fn provider_name(p: u8) -> &'static str {
+    providers::name(p)
+}
 
 pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -40,6 +61,15 @@ pub fn until(ms: i64) -> String {
     } else {
         format!("{min}m")
     }
+}
+
+pub fn clock_hhmm(ms: i64) -> String {
+    use chrono::{Local, TimeZone};
+    Local
+        .timestamp_millis_opt(ms)
+        .single()
+        .map(|dt| dt.format("%H:%M").to_string())
+        .unwrap_or_default()
 }
 
 pub fn money(v: f64) -> String {
@@ -72,12 +102,23 @@ pub fn tokens(n: u64) -> String {
 
 // ---------------------------------------------------------------- limits
 
+pub fn is_expired(w: &LimitWindow, now: i64) -> bool {
+    w.resets_at.is_some_and(|r| r <= now)
+}
+
+pub fn effective_used(w: &LimitWindow, now: i64) -> f64 {
+    if is_expired(w, now) { 0.0 } else { w.used.clamp(0.0, 100.0) }
+}
+
 /// Expected use at the reset if the pace so far goes on.
 pub fn projected(w: &LimitWindow, now: i64) -> f64 {
+    if is_expired(w, now) {
+        return 0.0;
+    }
     match w.resets_at {
         Some(r) if w.minutes > 0.0 => {
             let total = w.minutes * 60_000.0;
-            let elapsed = (1.0 - (r - now) as f64 / total).clamp(0.15, 1.0); // early in a window the pace is noisy
+            let elapsed = (1.0 - (r - now) as f64 / total).clamp(0.15, 1.0);
             w.used / elapsed
         }
         _ => w.used,
@@ -107,8 +148,8 @@ pub fn pill_windows<'a>(ws: &'a [LimitWindow], focus: &str) -> Option<(&'a Limit
     }
 }
 
-pub fn shown_pct(w: &LimitWindow, s: &Settings) -> f64 {
-    let used = w.used.clamp(0.0, 100.0);
+pub fn shown_pct(w: &LimitWindow, s: &Settings, now: i64) -> f64 {
+    let used = effective_used(w, now);
     if s.limits_as == "left" { 100.0 - used } else { used }
 }
 
@@ -121,15 +162,29 @@ pub fn card_tag(w: &LimitWindow) -> String {
     }
 }
 
-pub fn limit_tip(w: &LimitWindow, now: i64) -> String {
-    let left = w.resets_at.map(|r| format!(" · resets in {}", until(r - now))).unwrap_or_default();
+pub fn limit_tip(w: &LimitWindow, now: i64, cached: bool, observed: i64) -> String {
     let name = match (w.group, w.label == "Week") {
         (Some(g), true) => format!("{g} weekly limit"),
         (Some(g), false) => format!("{g} 5-hour limit"),
         (None, true) => "Weekly limit".into(),
         (None, false) => "5-hour limit".into(),
     };
-    format!("{name}: {:.0}% used{left} · projected at reset {:.0}%", w.used, projected(w, now))
+    if is_expired(w, now) {
+        let reset_at = w.resets_at.map(clock_hhmm).filter(|s| !s.is_empty());
+        return match reset_at {
+            Some(t) => format!("{name}: reset at {t}, not checked since"),
+            None => format!("{name}: window reset, not checked since"),
+        };
+    }
+    let left = w.resets_at.map(|r| format!(", resets in {}", until(r - now))).unwrap_or_default();
+    let suffix = if cached && observed > 0 {
+        format!(" (cached {}, click refresh to check now)", clock_hhmm(observed))
+    } else if observed > 0 && now - observed > 15 * 60_000 {
+        format!(" (as of {})", clock_hhmm(observed))
+    } else {
+        String::new()
+    };
+    format!("{name}: {:.0}% used{left}, projected {:.0}%{suffix}", w.used, projected(w, now))
 }
 
 // ---------------------------------------------------------------- drawing
@@ -248,14 +303,12 @@ pub fn app_icon(p: &Painter, r: Rect) {
     p.image(tex.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
 }
 
-/// Provider logo, `size` points wide, centred in `r`.
-/// Logo textures per context, by provider and pixel size.
 #[derive(Clone, Default)]
 struct LogoTextures(std::collections::HashMap<(u8, u32), egui::TextureHandle>);
 
 /// The agent's real logo, tinted, drawn into `r` (square).
 pub fn logo(p: &Painter, provider: u8, r: Rect, color: Option<Color32>) {
-    let c = color.unwrap_or(PROVIDER[provider as usize % N]);
+    let c = color.unwrap_or_else(|| provider_color(provider % N as u8));
     let ctx = p.ctx();
     let ppp = ctx.pixels_per_point();
     let px = (r.width() * ppp).round().max(1.0) as u32;
@@ -271,7 +324,6 @@ pub fn logo(p: &Painter, provider: u8, r: Rect, color: Option<Color32>) {
             t
         }
     };
-    // whole pixels keep the edges sharp
     let min = Pos2::new((r.min.x * ppp).round() / ppp, (r.min.y * ppp).round() / ppp);
     let rect = Rect::from_min_size(min, Vec2::splat(px as f32 / ppp));
     p.image(tex.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), c);
@@ -285,7 +337,7 @@ pub const CUP: [(&[(f32, f32)], bool); 4] = [
     (&[(13.0, 2.5), (13.0, 5.5)], false),
 ];
 
-/// Small line icons, drawn after the old SVGs.
+/// Small line icons.
 pub fn icon(p: &Painter, kind: &str, r: Rect, c: Color32) {
     let b = Box24 { r };
     match kind {
@@ -363,7 +415,6 @@ pub fn icon(p: &Painter, kind: &str, r: Rect, c: Color32) {
             line(p, &b, &[(8.5, 14.0), (15.5, 7.0)], false, 2.0, c);
         }
         "idle" => {
-            // crescent moon
             let pts: Vec<(f32, f32)> = (0..=20)
                 .map(|i| {
                     let a = (60.0 + 300.0 * i as f32 / 20.0f32).to_radians();
@@ -375,6 +426,11 @@ pub fn icon(p: &Painter, kind: &str, r: Rect, c: Color32) {
                 }))
                 .collect();
             line(p, &b, &pts, true, 2.0, c);
+        }
+        "resize" => {
+            // Two diagonal corner lines
+            line(p, &b, &[(10.0, 20.0), (20.0, 10.0)], false, 2.0, c);
+            line(p, &b, &[(15.0, 20.0), (20.0, 15.0)], false, 2.0, c);
         }
         _ => {}
     }
@@ -407,5 +463,14 @@ mod tests {
         assert_eq!((p.group, p.label), (Some("Gemini"), "Week"));
         let s = s.unwrap();
         assert_eq!((s.group, s.label), (Some("Gemini"), "Session"));
+    }
+
+    #[test]
+    fn expired_window_reports_zero_used() {
+        let now = 2_000_000_000_000;
+        let expired = LimitWindow { label: "Session", group: None, used: 92.0, resets_at: Some(now - 60_000), minutes: 300.0 };
+        assert!(is_expired(&expired, now));
+        assert_eq!(effective_used(&expired, now), 0.0);
+        assert_eq!(shown_pct(&expired, &Settings::default(), now), 0.0);
     }
 }

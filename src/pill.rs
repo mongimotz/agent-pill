@@ -1,21 +1,18 @@
 //! The pill: a native layered window drawn with tiny-skia and the Windows
 //! Segoe UI font.
 
+use crate::providers;
 use ab_glyph::{point, Font, FontVec, PxScale, ScaleFont};
 use std::sync::OnceLock;
 use tiny_skia::{FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
 
-pub const CLAUDE_RGB: [u8; 3] = [0xd9, 0x77, 0x57];
-pub const CODEX_RGB: [u8; 3] = [0x7f, 0x8c, 0xff];
-pub const OPENCODE_RGB: [u8; 3] = [0x3f, 0xb6, 0xa8];
-pub const ANTIGRAVITY_RGB: [u8; 3] = [0xd0, 0x7c, 0xe0];
 pub const TEXT_RGB: [u8; 3] = [0xf2, 0xf2, 0xf3];
 pub const DIM_RGB: [u8; 3] = [0x8e, 0x8e, 0x93];
 pub const WARN_RGB: [u8; 3] = [0xff, 0xb0, 0x20];
 pub const TRACK_RGB: [u8; 3] = [0x2a, 0x2a, 0x2d];
 
 pub fn provider_rgb(p: u8) -> [u8; 3] {
-    [CLAUDE_RGB, CODEX_RGB, OPENCODE_RGB, ANTIGRAVITY_RGB][p as usize % 4]
+    providers::rgb(p)
 }
 
 /// One piece of the pill's content.
@@ -31,6 +28,7 @@ pub enum Seg {
         secondary_pct: Option<u8>,
         secondary_warn: bool,
         live: bool,
+        dimmed: bool,
     },
     Sep,
     /// The PC is kept awake.
@@ -76,6 +74,7 @@ fn paint(rgb: [u8; 3], alpha: u8) -> Paint<'static> {
 }
 
 fn rounded(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
+    let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
     let k = 0.552_284_8 * r;
     let mut pb = PathBuilder::new();
     pb.move_to(x + r, y);
@@ -92,12 +91,12 @@ fn rounded(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
 }
 
 /// Draws a logo from its 24-unit design box.
-fn draw_logo(pm: &mut Pixmap, p: u8, x: f32, cy: f32, size: f32) {
-    crate::logos::fill(pm, p, x, cy - size / 2.0, size, &paint(provider_rgb(p), 255));
+fn draw_logo(pm: &mut Pixmap, p: u8, x: f32, cy: f32, size: f32, alpha: u8) {
+    crate::logos::fill(pm, p, x, cy - size / 2.0, size, &paint(provider_rgb(p), alpha));
 }
 
 /// Draws a circular progress ring centred at `(cx, cy)` starting at 12 o'clock clockwise.
-fn draw_ring(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, sw: f32, pct: u8, rgb: [u8; 3]) {
+fn draw_ring(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, sw: f32, pct: u8, rgb: [u8; 3], alpha: u8) {
     let stroke = Stroke { width: sw, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() };
     if let Some(track) = PathBuilder::from_circle(cx, cy, r) {
         pm.stroke_path(&track, &paint(TRACK_RGB, 255), &stroke, Transform::identity(), None);
@@ -107,12 +106,12 @@ fn draw_ring(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, sw: f32, pct: u8, rgb: [
     }
     if pct >= 100 {
         if let Some(full) = PathBuilder::from_circle(cx, cy, r) {
-            pm.stroke_path(&full, &paint(rgb, 255), &stroke, Transform::identity(), None);
+            pm.stroke_path(&full, &paint(rgb, alpha), &stroke, Transform::identity(), None);
         }
         return;
     }
     let sweep = std::f32::consts::TAU * (pct as f32 / 100.0);
-    let steps = ((sweep / 0.12).ceil() as usize).max(4);
+    let steps = ((sweep / 0.08).ceil() as usize).max(6);
     let start = -std::f32::consts::FRAC_PI_2;
     let mut pb = PathBuilder::new();
     for i in 0..=steps {
@@ -125,7 +124,7 @@ fn draw_ring(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, sw: f32, pct: u8, rgb: [
         }
     }
     if let Some(arc) = pb.finish() {
-        pm.stroke_path(&arc, &paint(rgb, 255), &stroke, Transform::identity(), None);
+        pm.stroke_path(&arc, &paint(rgb, alpha), &stroke, Transform::identity(), None);
     }
 }
 
@@ -251,23 +250,24 @@ fn layout(mut pm: Option<&mut Pixmap>, segs: &[Seg], m: &Metrics, h: f32) -> f32
         match seg {
             Seg::Logo(p) => {
                 if let Some(pm) = pm.as_deref_mut() {
-                    draw_logo(pm, *p, x, cy, m.logo);
+                    draw_logo(pm, *p, x, cy, m.logo, 255);
                 }
                 x += m.logo;
             }
             Seg::Text(t, c) => x += text(pm.as_deref_mut(), t, x, baseline(m.big, cy), m.big, *c),
             Seg::Small(t, c) => x += text(pm.as_deref_mut(), t, x, baseline(m.small, cy), m.small, *c),
-            Seg::Gauge { provider, primary_pct, primary_warn, secondary_pct, secondary_warn, live } => {
+            Seg::Gauge { provider, primary_pct, primary_warn, secondary_pct, secondary_warn, live, dimmed } => {
                 let ring_box = 24.0 * m.s;
                 let ring_r = (10.5 * m.s).min((h - 6.0 * m.s) / 2.0).max(6.0 * m.s);
                 let ring_sw = (2.2 * m.s).max(1.4);
                 let prov_rgb = provider_rgb(*provider);
                 let ring_rgb = if *primary_warn { WARN_RGB } else { prov_rgb };
+                let alpha = if *dimmed { 150 } else { 255 };
                 let cx = x + ring_box / 2.0;
                 if let Some(pm) = pm.as_deref_mut() {
-                    draw_ring(pm, cx, cy, ring_r, ring_sw, *primary_pct, ring_rgb);
+                    draw_ring(pm, cx, cy, ring_r, ring_sw, *primary_pct, ring_rgb, alpha);
                     let logo_sz = (ring_r * 1.12).min(11.5 * m.s);
-                    draw_logo(pm, *provider, cx - logo_sz / 2.0, cy, logo_sz);
+                    draw_logo(pm, *provider, cx - logo_sz / 2.0, cy, logo_sz, alpha);
                 }
                 x += ring_box + 5.0 * m.s;
 
@@ -276,6 +276,8 @@ fn layout(mut pm: Option<&mut Pixmap>, segs: &[Seg], m: &Metrics, h: f32) -> f32
                 let label = format!("{primary_pct}%");
                 let num_rgb = if *primary_warn {
                     WARN_RGB
+                } else if *dimmed {
+                    DIM_RGB
                 } else if *live {
                     prov_rgb
                 } else {
@@ -303,9 +305,9 @@ fn layout(mut pm: Option<&mut Pixmap>, segs: &[Seg], m: &Metrics, h: f32) -> f32
                         if sec_pct > 0 {
                             let fw = (col_w * sec_pct as f32 / 100.0).max(bar_h).min(col_w);
                             let bar_rgb = if *secondary_warn { WARN_RGB } else { prov_rgb };
-                            let alpha = if *secondary_warn { 255 } else { 230 };
+                            let bar_alpha = if *secondary_warn { 255 } else if *dimmed { 140 } else { 230 };
                             if let Some(fl) = rounded(x, bar_y, fw, bar_h, r) {
-                                pm.fill_path(&fl, &paint(bar_rgb, alpha), FillRule::Winding, Transform::identity(), None);
+                                pm.fill_path(&fl, &paint(bar_rgb, bar_alpha), FillRule::Winding, Transform::identity(), None);
                             }
                         }
                     }
@@ -342,10 +344,13 @@ fn metrics(scale: f64) -> Metrics {
 fn render(segs: &[Seg], w: u32, h: u32, m: &Metrics) -> Option<Pixmap> {
     let mut pm = Pixmap::new(w, h)?;
     let (wf, hf) = (w as f32, h as f32);
-    if let Some(bg) = rounded(0.5, 0.5, wf - 1.0, hf - 1.0, (hf - 1.0) / 2.0) {
+    // Inset by half the rounded stroke width so HiDPI borders never clip on the straight edges.
+    let sw = m.s.round().max(1.0);
+    let inset = sw * 0.5;
+    if let Some(bg) = rounded(inset, inset, wf - 2.0 * inset, hf - 2.0 * inset, (hf - 2.0 * inset) / 2.0) {
         pm.fill_path(&bg, &paint([0, 0, 0], 255), FillRule::Winding, Transform::identity(), None);
-        let stroke = Stroke { width: m.s.max(1.0), ..Stroke::default() };
-        pm.stroke_path(&bg, &paint([0x2c, 0x2c, 0x2f], 255), &stroke, Transform::identity(), None);
+        let stroke = Stroke { width: sw, ..Stroke::default() };
+        pm.stroke_path(&bg, &paint([0x28, 0x28, 0x2b], 255), &stroke, Transform::identity(), None);
     }
     layout(Some(&mut pm), segs, m, hf);
     Some(pm)
@@ -370,12 +375,60 @@ mod win {
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::WindowsAndMessaging::*;
 
+    struct PillDib {
+        dc: HDC,
+        bmp: HBITMAP,
+        old: HGDIOBJ,
+        bits: *mut u8,
+        w: i32,
+        h: i32,
+    }
+
+    impl PillDib {
+        unsafe fn new(w: i32, h: i32) -> Option<PillDib> {
+            let screen = GetDC(None);
+            let dc = CreateCompatibleDC(Some(screen));
+            ReleaseDC(None, screen);
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            let Ok(bmp) = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+                let _ = DeleteDC(dc);
+                return None;
+            };
+            let old = SelectObject(dc, bmp.into());
+            Some(PillDib { dc, bmp, old, bits: bits as *mut u8, w, h })
+        }
+    }
+
+    impl Drop for PillDib {
+        fn drop(&mut self) {
+            unsafe {
+                SelectObject(self.dc, self.old);
+                let _ = DeleteObject(self.bmp.into());
+                let _ = DeleteDC(self.dc);
+            }
+        }
+    }
+
     struct Last {
         segs: Vec<Seg>,
+        scale_bits: u64,
         width: u32,
         rect: (i32, i32, u32, u32),
         shown: bool,
         ticks: u32,
+        dib: Option<PillDib>,
     }
     static mut LAST: Option<Last> = None;
 
@@ -383,11 +436,17 @@ mod win {
     unsafe fn tick(hwnd: HWND) {
         let Some(host) = HOST.get() else { return };
         let scale = GetDpiForWindow(hwnd) as f64 / 96.0;
-        let m = metrics(if scale > 0.0 { scale } else { 1.0 });
+        let eff_scale = if scale > 0.0 { scale } else { 1.0 };
+        let scale_bits = eff_scale.to_bits();
+        let m = metrics(eff_scale);
         let segs = host.segments();
-        let last = LAST.get_or_insert(Last { segs: vec![], width: 0, rect: (0, 0, 0, 0), shown: false, ticks: 0 });
+        let last = LAST.get_or_insert(Last { segs: vec![], scale_bits: 0, width: 0, rect: (0, 0, 0, 0), shown: false, ticks: 0, dib: None });
         last.ticks = last.ticks.wrapping_add(1);
-        let w = if segs == last.segs && last.width > 0 { last.width } else { layout(None, &segs, &m, 30.0).ceil() as u32 };
+        let w = if segs == last.segs && scale_bits == last.scale_bits && last.width > 0 {
+            last.width
+        } else {
+            layout(None, &segs, &m, 30.0).ceil() as u32
+        };
         let place = host.place(w, m.s as f64);
         let Some((x, y, h)) = place else {
             if last.shown {
@@ -396,17 +455,17 @@ mod win {
             }
             return;
         };
-        // the owner keeps the pill above the taskbar
         let owner = host.owner();
         if owner != 0 && GetWindowLongPtrW(hwnd, GWLP_HWNDPARENT) != owner {
             SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, owner);
         }
         let rect = (x, y, w, h);
-        if segs != last.segs || rect != last.rect || !last.shown {
+        if segs != last.segs || scale_bits != last.scale_bits || rect != last.rect || !last.shown {
             if let Some(pm) = render(&segs, w, h, &m) {
-                present(hwnd, &pm, x, y);
+                present(hwnd, &mut last.dib, &pm, x, y);
             }
             last.segs = segs;
+            last.scale_bits = scale_bits;
             last.width = w;
             last.rect = rect;
         }
@@ -414,48 +473,30 @@ mod win {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             last.shown = true;
         }
-        // stay above windows that took the top since (every 1.5 s)
         if last.ticks % 10 == 0 {
             let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
     }
 
-    /// Copies the pixmap (premultiplied RGBA) into a DIB and hands it to the layered window.
-    unsafe fn present(hwnd: HWND, pm: &Pixmap, x: i32, y: i32) {
+    unsafe fn present(hwnd: HWND, slot: &mut Option<PillDib>, pm: &Pixmap, x: i32, y: i32) {
         let (w, h) = (pm.width() as i32, pm.height() as i32);
-        let screen = GetDC(None);
-        let dc = CreateCompatibleDC(Some(screen));
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-        if let Ok(bmp) = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
-            let dst = std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize);
-            for (d, s) in dst.chunks_exact_mut(4).zip(pm.data().chunks_exact(4)) {
-                d[0] = s[2];
-                d[1] = s[1];
-                d[2] = s[0];
-                d[3] = s[3];
-            }
-            let old = SelectObject(dc, bmp.into());
-            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
-            let _ = UpdateLayeredWindow(
-                hwnd, Some(screen), Some(&POINT { x, y }), Some(&SIZE { cx: w, cy: h }), Some(dc), Some(&POINT { x: 0, y: 0 }),
-                COLORREF(0), Some(&blend), ULW_ALPHA,
-            );
-            SelectObject(dc, old);
-            let _ = DeleteObject(bmp.into());
+        if slot.as_ref().is_none_or(|d| d.w != w || d.h != h) {
+            *slot = PillDib::new(w, h);
         }
-        let _ = DeleteDC(dc);
+        let Some(dib) = slot.as_mut() else { return };
+        let dst = std::slice::from_raw_parts_mut(dib.bits, (w * h * 4) as usize);
+        for (d, s) in dst.chunks_exact_mut(4).zip(pm.data().chunks_exact(4)) {
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+            d[3] = s[3];
+        }
+        let screen = GetDC(None);
+        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+        let _ = UpdateLayeredWindow(
+            hwnd, Some(screen), Some(&POINT { x, y }), Some(&SIZE { cx: w, cy: h }), Some(dib.dc), Some(&POINT { x: 0, y: 0 }),
+            COLORREF(0), Some(&blend), ULW_ALPHA,
+        );
         ReleaseDC(None, screen);
     }
 
@@ -500,7 +541,6 @@ mod win {
                 WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
                 class, w!("Agent Pill"), WS_POPUP, 0, 0, 1, 1, None, None, Some(module.into()), None,
             ).ok()?;
-            // position every 150 ms (follows a sliding taskbar); content changes at most once a second
             SetTimer(Some(hwnd), 1, 150, None);
             tick(hwnd);
             Some(hwnd)
@@ -518,16 +558,16 @@ mod tests {
     #[test]
     fn renders_gauge_segments_across_states() {
         let segs = vec![
-            Seg::Gauge { provider: 3, primary_pct: 74, primary_warn: false, secondary_pct: Some(88), secondary_warn: false, live: false },
+            Seg::Gauge { provider: 3, primary_pct: 74, primary_warn: false, secondary_pct: Some(88), secondary_warn: false, live: false, dimmed: false },
             Seg::Sep,
-            Seg::Gauge { provider: 0, primary_pct: 100, primary_warn: false, secondary_pct: Some(40), secondary_warn: true, live: false },
+            Seg::Gauge { provider: 0, primary_pct: 100, primary_warn: false, secondary_pct: Some(40), secondary_warn: true, live: false, dimmed: true },
             Seg::Sep,
-            Seg::Gauge { provider: 1, primary_pct: 14, primary_warn: true, secondary_pct: Some(0), secondary_warn: false, live: false },
+            Seg::Gauge { provider: 1, primary_pct: 14, primary_warn: true, secondary_pct: Some(0), secondary_warn: false, live: false, dimmed: false },
             Seg::Sep,
-            Seg::Gauge { provider: 2, primary_pct: 50, primary_warn: false, secondary_pct: None, secondary_warn: false, live: true },
+            Seg::Gauge { provider: 2, primary_pct: 50, primary_warn: false, secondary_pct: None, secondary_warn: false, live: true, dimmed: false },
             Seg::Awake,
         ];
-        for scale in [1.0, 1.5] {
+        for scale in [1.0, 1.5, 2.0] {
             let m = metrics(scale);
             let h = (36.0 * scale).round() as u32;
             let w = layout(None, &segs, &m, 30.0).ceil() as u32;

@@ -47,3 +47,6 @@ opt-level = "s"
 lto = true
 strip = true
 codegen-units = 1
+
+[profile.release.package.agent-pill]
+opt-level = 3

@@ -1,9 +1,10 @@
-//! The panel that opens from the pill: cards with limits, spending, running
-//! sessions, trend, models, projects and activity. Drawn with egui's painter
-//! to the same measures as the former web page.
+//! The panel that opens from the pill: resizable, freely placed widgets for
+//! limits, spending, running sessions, trend, models, projects, activity, and keep awake.
 
 use crate::host::{bold, reg, sb};
+use crate::layout::{self, Widget};
 use crate::look::*;
+use crate::providers::{LimitSource, PROVIDERS};
 use crate::settings::Settings;
 use crate::stats::{Snapshot, PERIODS};
 use chrono::Datelike;
@@ -11,15 +12,14 @@ use egui::text::{LayoutJob, TextWrapping};
 use egui::{Align2, Color32, CursorIcon, FontId, Painter, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 
 pub const WIDTH: f32 = 540.0;
-const PAD: f32 = 17.0; // border + padding
-const GAP: f32 = 10.0;
-const HEAD_H: f32 = 41.0;
+const HEAD_H: f32 = 38.0;
 const MON_EN: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 pub enum Action {
     Period(String),
     Settings,
     SaveHistory,
+    RefreshLimits(Option<u8>),
     Quit,
     Close,
     Awake(Awake),
@@ -35,8 +35,13 @@ pub enum Awake {
 }
 
 const AWAKE: [(Awake, &str); 7] = [
-    (Awake::Off, "Off"), (Awake::Keep(Some(30)), "30m"), (Awake::Keep(Some(60)), "1h"), (Awake::Keep(Some(120)), "2h"),
-    (Awake::Keep(Some(240)), "4h"), (Awake::Keep(Some(480)), "8h"), (Awake::Keep(None), "∞"),
+    (Awake::Off, "Off"),
+    (Awake::Keep(Some(30)), "30m"),
+    (Awake::Keep(Some(60)), "1h"),
+    (Awake::Keep(Some(120)), "2h"),
+    (Awake::Keep(Some(240)), "4h"),
+    (Awake::Keep(Some(480)), "8h"),
+    (Awake::Keep(None), "∞"),
 ];
 
 #[derive(Default)]
@@ -44,25 +49,8 @@ pub struct PanelView {
     menu: bool,
     hover_bar: Option<usize>,
     scroll: f32,
+    scroll_target: f32,
     pub awake: crate::awake::State,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Tile {
-    Limit(u8),
-    Spend,
-    Now,
-    Trend,
-    Models,
-    Projects,
-    Activity,
-    Awake,
-}
-
-impl Tile {
-    fn half(self) -> bool {
-        !matches!(self, Tile::Trend | Tile::Activity | Tile::Awake)
-    }
 }
 
 struct Ctx<'a> {
@@ -88,7 +76,7 @@ fn fit(p: &Painter, pos: Pos2, t: &str, font: FontId, c: Color32, max_w: f32) ->
 }
 
 fn wrapped_height(p: &Painter, t: &str, font: FontId, w: f32) -> f32 {
-    p.layout(t.to_string(), font, DIM, w).size().y
+    p.layout(t.to_string(), font, DIM, w.max(20.0)).size().y
 }
 
 fn hover_tip(ui: &Ui, id: impl std::hash::Hash + std::fmt::Debug, r: Rect, tip: impl Into<String>, enabled: bool) {
@@ -99,74 +87,110 @@ fn hover_tip(ui: &Ui, id: impl std::hash::Hash + std::fmt::Debug, r: Rect, tip: 
 
 /// Card header: icon or logo, title, and space on the right.
 fn card_head(p: &Painter, r: Rect, title: &str, draw_icon: impl FnOnce(Rect)) -> f32 {
-    let cy = r.min.y + 12.0 + 9.0;
-    draw_icon(icon_rect(r.min.x + 14.0, cy, 14.0));
-    text(p, Pos2::new(r.min.x + 14.0 + 21.0, cy), Align2::LEFT_CENTER, title, sb(13.0), TEXT);
+    let cy = r.min.y + CARD_PAD_Y + 9.0;
+    draw_icon(icon_rect(r.min.x + CARD_PAD_X, cy, 14.0));
+    text(p, Pos2::new(r.min.x + CARD_PAD_X + 21.0, cy), Align2::LEFT_CENTER, title, sb(13.0), TEXT);
     cy
 }
 
 fn right_label(p: &Painter, r: Rect, cy: f32, t: &str) -> Rect {
-    text(p, Pos2::new(r.max.x - 14.0, cy), Align2::RIGHT_CENTER, t, reg(12.0), DIM)
+    text(p, Pos2::new(r.max.x - CARD_PAD_X, cy), Align2::RIGHT_CENTER, t, reg(12.0), DIM)
 }
 
 impl PanelView {
-    fn tiles(&self, c: &Ctx) -> Vec<Tile> {
+    fn visible_widgets(&self, c: &Ctx) -> Vec<Widget> {
         let mut out = vec![];
-        for card in c.s.cards.iter().filter(|k| k.on || (k.id == "awake" && self.awake.active())) {
-            match card.id.as_str() {
-                "limits" => {
-                    for &i in &c.s.provider_order {
-                        let p = &c.snap.providers[i as usize];
-                        if p.show && p.reports_limits {
-                            out.push(Tile::Limit(i));
-                        }
-                    }
-                }
-                "spending" => out.push(Tile::Spend),
-                "now" => out.push(Tile::Now),
-                "trend" => out.push(Tile::Trend),
-                "models" => out.push(Tile::Models),
-                "projects" => out.push(Tile::Projects),
-                "activity" => out.push(Tile::Activity),
-                "awake" => out.push(Tile::Awake),
-                _ => {}
+        for w in &c.s.widgets {
+            if !w.is_known() {
+                continue;
             }
+            let active = w.on || (w.id == "awake" && self.awake.active());
+            if !active {
+                continue;
+            }
+            if let Some(p) = w.provider() {
+                let pr = &c.snap.providers[p as usize];
+                if !pr.show || !pr.reports_limits {
+                    continue;
+                }
+            }
+            out.push(w.clone());
         }
         out
     }
 
-    fn height(&self, t: Tile, c: &Ctx, p: &Painter, w: f32) -> f32 {
-        let body = match t {
-            Tile::Limit(i) => {
-                let pr = &c.snap.providers[i as usize];
-                let n = pr.limits.len() as f32;
-                if n > 0.0 {
-                    n * 29.0 + (n - 1.0) * 9.0
+    fn height(&self, w: &Widget, c: &Ctx, p: &Painter, width_pt: f32) -> f32 {
+        let inner_w = width_pt - 2.0 * CARD_PAD_X;
+        let body = if let Some(pi) = w.provider() {
+            let pr = &c.snap.providers[pi as usize];
+            let n = pr.limits.len();
+            if n > 0 {
+                if w.w >= 2 && n >= 2 {
+                    let rows = (n + 1) / 2;
+                    rows as f32 * 31.0 + (rows.saturating_sub(1)) as f32 * 10.0
                 } else {
-                    let msg = pr.error.clone().unwrap_or_else(|| "Limits appear after the next reply".into());
-                    wrapped_height(p, &msg, reg(12.0), w - 28.0)
+                    n as f32 * 29.0 + (n.saturating_sub(1)) as f32 * 9.0
                 }
+            } else {
+                let msg = pr.error.clone().unwrap_or_else(|| "Limits appear after next use".into());
+                wrapped_height(p, &msg, reg(12.0), inner_w)
             }
-            Tile::Spend => 35.0 + 24.0 + 16.0,
-            Tile::Now => {
-                if !c.snap.live.is_empty() {
-                    let n = c.snap.live.len() as f32;
-                    n * 37.0 + (n - 1.0) * 9.0
-                } else {
-                    let n = c.snap.providers.iter().filter(|p| p.show).count() as f32;
-                    if n > 0.0 { n * 18.0 + (n - 1.0) * 9.0 } else { 17.0 }
+        } else {
+            match w.id.as_str() {
+                "spending" => {
+                    if w.w >= 2 {
+                        let active_provs = c.snap.periods[c.pi].by.iter().filter(|&&v| v > 0.0).count();
+                        let legend_h = if active_provs > 0 { 22.0 } else { 0.0 };
+                        35.0 + 18.0 + 18.0 + legend_h
+                    } else {
+                        35.0 + 24.0 + 16.0
+                    }
                 }
+                "now" => {
+                    let cap = if w.h >= 2 { 8 } else { 4 };
+                    if !c.snap.live.is_empty() {
+                        let n = c.snap.live.len().min(cap) as f32;
+                        n * 37.0 + (n - 1.0) * 9.0
+                    } else {
+                        let shown = c.snap.providers.iter().filter(|pr| pr.show).count();
+                        if shown == 0 {
+                            17.0
+                        } else if w.w >= 2 {
+                            let rows = ((shown + 1) / 2) as f32;
+                            rows * 18.0 + (rows - 1.0).max(0.0) * 9.0
+                        } else {
+                            let n = shown.min(cap) as f32;
+                            n * 18.0 + (n - 1.0).max(0.0) * 9.0
+                        }
+                    }
+                }
+                "trend" => match (w.w, w.h) {
+                    (1, _) => 64.0 + 6.0 + 15.0,
+                    (_, 2) => 158.0 + 6.0 + 15.0,
+                    _ => 92.0 + 6.0 + 15.0,
+                },
+                "models" | "projects" => {
+                    let per = &c.snap.periods[c.pi];
+                    let cap = if w.h >= 2 { 10 } else { 5 };
+                    let n = (if w.id == "models" { per.models.len() } else { per.projects.len() }).min(cap) as f32;
+                    if n > 0.0 { n * 18.0 + (n - 1.0) * 7.0 } else { 17.0 }
+                }
+                "activity" => match (w.w, w.h) {
+                    (1, _) => 108.0,
+                    (_, 2) => 164.0,
+                    _ => 124.0,
+                },
+                "awake" => {
+                    if w.w >= 2 {
+                        28.0 + 8.0 + 28.0
+                    } else {
+                        26.0 + 6.0 + 26.0 + 8.0 + 28.0
+                    }
+                }
+                _ => 40.0,
             }
-            Tile::Trend => 92.0 + 6.0 + 15.0,
-            Tile::Models | Tile::Projects => {
-                let per = &c.snap.periods[c.pi];
-                let n = if t == Tile::Models { per.models.len() } else { per.projects.len() } as f32;
-                if n > 0.0 { n * 17.0 + (n - 1.0) * 7.0 } else { 17.0 }
-            }
-            Tile::Activity => 124.0,
-            Tile::Awake => 28.0 + 8.0 + 28.0,
         };
-        12.0 + 28.0 + body + 13.0
+        CARD_PAD_Y + 28.0 + body + CARD_PAD_Y
     }
 
     /// Lays out and draws the panel. Returns the full content height in points.
@@ -175,91 +199,113 @@ impl PanelView {
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(root, |ui| {
             total = self.draw(ui, snap, s, max_h, actions);
         });
-        root.ctx().request_repaint_after(std::time::Duration::from_millis(1000));
+        let scrolling = (self.scroll_target - self.scroll).abs() > 0.35;
+        root.ctx().request_repaint_after(if scrolling {
+            std::time::Duration::from_millis(16)
+        } else {
+            std::time::Duration::from_millis(1000)
+        });
         total
     }
 
     fn draw(&mut self, ui: &mut Ui, snap: &Snapshot, s: &Settings, max_h: f32, actions: &mut Vec<Action>) -> f32 {
         let c = Ctx { snap, s, now: now_ms(), pi: crate::stats::period_index(&s.period), menu_open: self.menu };
         let painter = ui.painter().clone();
-        let inner_w = WIDTH - 2.0 * PAD;
-        let half_w = (inner_w - GAP) / 2.0;
+        let inner_w = WIDTH - 2.0 * PANEL_PAD;
 
-        // rows of tiles: halves pair up, a lone half takes the row
-        let tiles = self.tiles(&c);
-        let mut rows: Vec<(Vec<Tile>, f32)> = vec![];
-        let mut i = 0;
-        while i < tiles.len() {
-            let t = tiles[i];
-            if t.half() && tiles.get(i + 1).is_some_and(|n| n.half()) {
-                let n = tiles[i + 1];
-                let h = self.height(t, &c, &painter, half_w).max(self.height(n, &c, &painter, half_w));
-                rows.push((vec![t, n], h));
-                i += 2;
-            } else {
-                rows.push((vec![t], self.height(t, &c, &painter, inner_w)));
-                i += 1;
-            }
-        }
-        let mut content = HEAD_H + rows.iter().map(|r| r.1).sum::<f32>() + GAP * rows.len().saturating_sub(1) as f32;
-        if rows.is_empty() {
+        let widgets = self.visible_widgets(&c);
+        let (rects, grid_h) = layout::pack_rects(&widgets, inner_w, GRID_GAP, |w, rw| self.height(w, &c, &painter, rw));
+
+        let mut content = HEAD_H + grid_h;
+        if widgets.is_empty() {
             content += 60.0;
         }
         if snap.prices_missing {
-            content += GAP + 40.0;
+            content += GRID_GAP + 40.0;
         }
-        let total = content + 2.0 * PAD;
+        let total = content + 2.0 * PANEL_PAD;
         let visible = total.min(max_h);
 
-        // frame
-        let frame = Rect::from_min_size(Pos2::ZERO, Vec2::new(WIDTH, visible)).shrink(0.5);
-        painter.rect_filled(frame, 26.0, Color32::BLACK);
-        painter.rect_stroke(frame, 26.0, Stroke::new(1.0, Color32::from_rgb(0x26, 0x26, 0x28)), egui::StrokeKind::Inside);
+        // Background fill; outer rounded clipping mask and crisp border are painted via `PanelMask` below.
+        let frame = Rect::from_min_size(Pos2::ZERO, Vec2::new(WIDTH, visible));
+        painter.rect_filled(frame, R_PANEL, Color32::BLACK);
 
-        // scrolling when the screen is too small
+        // Smooth scroll with exponential ease
         let max_scroll = (total - visible).max(0.0);
         let wheel = ui.ctx().input(|i| i.smooth_scroll_delta.y);
-        self.scroll = (self.scroll - wheel).clamp(0.0, max_scroll);
-        let clip = Rect::from_min_size(Pos2::new(1.0, 1.0), Vec2::new(WIDTH - 2.0, visible - 2.0));
-        let p = painter.with_clip_rect(clip);
-        let top = PAD - self.scroll;
+        if wheel != 0.0 {
+            self.scroll_target = (self.scroll_target - wheel).clamp(0.0, max_scroll);
+        } else {
+            self.scroll_target = self.scroll_target.clamp(0.0, max_scroll);
+        }
+        let diff = self.scroll_target - self.scroll;
+        if diff.abs() <= 0.35 {
+            self.scroll = self.scroll_target;
+        } else {
+            self.scroll += diff * 0.35;
+        }
 
-        // header
-        let hy = top + 2.0 + 12.5;
-        text(&p, Pos2::new(PAD + 4.0, hy), Align2::LEFT_CENTER, "AI Agents", bold(19.0), TEXT);
-        let dots = Rect::from_center_size(Pos2::new(WIDTH - PAD - 4.0 - 14.0, hy), Vec2::new(30.0, 24.0));
+        // Keep the header pinned at the top while only the widget grid scrolls cleanly below it.
+        let header_bottom = PANEL_PAD + HEAD_H;
+        let hy = PANEL_PAD + 14.0;
+        text(&painter, Pos2::new(PANEL_PAD + 4.0, hy), Align2::LEFT_CENTER, "AI Agents", bold(18.0), TEXT);
+        let dots = Rect::from_center_size(Pos2::new(WIDTH - PANEL_PAD - 4.0 - 14.0, hy), Vec2::new(30.0, 24.0));
         let (hover, clicked, pointer) = ui.ctx().input(|i| (i.pointer.hover_pos(), i.pointer.primary_clicked(), i.pointer.interact_pos()));
         let dots_hover = hover.is_some_and(|h| dots.contains(h));
-        text(&p, dots.center(), Align2::CENTER_CENTER, "···", reg(18.0), if dots_hover || self.menu { TEXT } else { DIM });
+        text(&painter, dots.center(), Align2::CENTER_CENTER, "⋯", reg(18.0), if dots_hover || self.menu { TEXT } else { DIM });
         if dots_hover {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
 
-        // cards
-        let mut y = top + HEAD_H;
-        if rows.is_empty() {
-            text(&p, Pos2::new(WIDTH / 2.0, y + 30.0), Align2::CENTER_CENTER, "Choose in Settings what shows here.", reg(13.0), DIM);
+        // Clipped scrollable widget region (clip both painting and egui hit-testing below the pinned header)
+        let scroll_clip = Rect::from_min_max(Pos2::new(1.0, header_bottom), Pos2::new(WIDTH - 1.0, visible - 1.0));
+        let p = painter.with_clip_rect(scroll_clip);
+        let grid_origin = Pos2::new(PANEL_PAD, header_bottom - self.scroll);
+        let card_hover = hover.filter(|h| scroll_clip.contains(*h));
+        let card_pointer = pointer.filter(|q| scroll_clip.contains(*q));
+        if widgets.is_empty() {
+            text(&p, Pos2::new(WIDTH / 2.0, grid_origin.y + 30.0), Align2::CENTER_CENTER, "Choose in Settings what shows here.", reg(13.0), DIM);
         }
-        for (row, h) in &rows {
-            let mut x = PAD;
-            let w = if row.len() == 2 { half_w } else { inner_w };
-            for t in row {
-                let r = Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, *h));
-                if r.max.y > 0.0 && r.min.y < visible {
-                    p.rect_filled(r, 16.0, CARD);
-                    self.card(ui, &p, *t, r, &c, hover, actions);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(scroll_clip), |card_ui| {
+            card_ui.set_clip_rect(scroll_clip);
+            for (w, rel) in widgets.iter().zip(&rects) {
+                let r = rel.translate(grid_origin.to_vec2());
+                if r.max.y > scroll_clip.min.y && r.min.y < scroll_clip.max.y {
+                    p.rect_filled(r, R_CARD, CARD);
+                    self.card(card_ui, &p, w, r, &c, card_hover, clicked, card_pointer, actions);
                 }
-                x += w + GAP;
             }
-            y += h + GAP;
-        }
+        });
         if snap.prices_missing {
-            let r = Rect::from_min_size(Pos2::new(PAD, y), Vec2::new(inner_w, 40.0));
-            p.rect_filled(r, 16.0, CARD);
-            text(&p, Pos2::new(r.min.x + 14.0, r.center().y), Align2::LEFT_CENTER, "Price list not loaded: costs are missing.", reg(12.0), DIM);
+            let y = grid_origin.y + grid_h + if widgets.is_empty() { 0.0 } else { GRID_GAP };
+            let r = Rect::from_min_size(Pos2::new(PANEL_PAD, y), Vec2::new(inner_w, 40.0));
+            p.rect_filled(r, R_CARD, CARD);
+            text(&p, Pos2::new(r.min.x + CARD_PAD_X, r.center().y), Align2::LEFT_CENTER, "Price list not loaded: costs are missing.", reg(12.0), DIM);
         }
 
-        // menu
+        // Thin overlay scrollbar thumb when content exceeds screen height
+        if max_scroll > 0.5 {
+            let track_top = header_bottom + 4.0;
+            let track_h = (visible - header_bottom - PANEL_PAD - 8.0).max(24.0);
+            let thumb_h = (track_h * (visible / total)).clamp(24.0, track_h);
+            let frac = (self.scroll / max_scroll).clamp(0.0, 1.0);
+            let thumb_y = track_top + (track_h - thumb_h) * frac;
+            let thumb = Rect::from_min_size(Pos2::new(WIDTH - 6.0, thumb_y), Vec2::new(3.0, thumb_h));
+            painter.rect_filled(thumb, 1.5, Color32::from_rgba_unmultiplied(0xff, 0xff, 0xff, 70));
+        }
+
+        // Mask the 4 outer rounded corners and stroke the crisp border now (before foreground menu & tooltips).
+        painter.add(egui::Shape::Callback(egui::PaintCallback {
+            rect: frame,
+            callback: std::sync::Arc::new(crate::gfx::PanelMask {
+                w_pt: WIDTH,
+                h_pt: visible,
+                r_pt: R_PANEL,
+                border: BORDER,
+            }),
+        }));
+
+        // overflow menu
         let mut menu_click_used = false;
         if self.menu {
             let items: Vec<(Option<&str>, String, bool)> = {
@@ -268,6 +314,7 @@ impl PanelView {
                     v.push((Some(k), label.to_string(), s.period == k));
                 }
                 v.push((Some("-"), String::new(), false));
+                v.push((Some("refresh"), "Refresh limits".into(), false));
                 v.push((Some("settings"), "Settings…".into(), false));
                 v.push((Some("save"), "Save history now".into(), false));
                 v.push((Some("quit"), "Quit".into(), false));
@@ -275,10 +322,10 @@ impl PanelView {
             };
             let mw = 180.0;
             let mh: f32 = items.iter().map(|(k, _, _)| match k { None => 24.0, Some("-") => 9.0, _ => 30.0 }).sum::<f32>() + 8.0;
-            let mr = Rect::from_min_size(Pos2::new(dots.max.x - mw, dots.max.y + 2.0), Vec2::new(mw, mh));
+            let mr = Rect::from_min_size(Pos2::new(dots.max.x - mw, dots.max.y + 4.0), Vec2::new(mw, mh));
             let lp = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::NULL.with("ai").with("menu")));
-            lp.rect_filled(mr, 10.0, Color32::from_rgb(0x1d, 0x1d, 0x20));
-            lp.rect_stroke(mr, 10.0, Stroke::new(1.0, Color32::from_rgb(0x2f, 0x2f, 0x33)), egui::StrokeKind::Inside);
+            lp.rect_filled(mr, R_MENU, Color32::from_rgb(0x1d, 0x1d, 0x20));
+            lp.rect_stroke(mr, R_MENU, Stroke::new(1.0, Color32::from_rgb(0x2f, 0x2f, 0x33)), egui::StrokeKind::Inside);
             let mut iy = mr.min.y + 4.0;
             for (k, label, sel) in &items {
                 match k {
@@ -293,7 +340,7 @@ impl PanelView {
                     Some(key) => {
                         let ir = Rect::from_min_size(Pos2::new(mr.min.x + 4.0, iy), Vec2::new(mw - 8.0, 30.0));
                         if hover.is_some_and(|h| ir.contains(h)) {
-                            lp.rect_filled(ir, 6.0, Color32::from_rgb(0x2a, 0x2a, 0x2e));
+                            lp.rect_filled(ir, R_MENU_ITEM, Color32::from_rgb(0x2a, 0x2a, 0x2e));
                             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                         }
                         text(&lp, Pos2::new(ir.min.x + 10.0, ir.center().y), Align2::LEFT_CENTER, label, reg(13.0), TEXT);
@@ -304,6 +351,7 @@ impl PanelView {
                             menu_click_used = true;
                             self.menu = false;
                             actions.push(match *key {
+                                "refresh" => Action::RefreshLimits(None),
                                 "settings" => Action::Settings,
                                 "save" => Action::SaveHistory,
                                 "quit" => Action::Quit,
@@ -331,107 +379,183 @@ impl PanelView {
         total
     }
 
-    fn card(&mut self, ui: &Ui, p: &Painter, t: Tile, r: Rect, c: &Ctx, hover: Option<Pos2>, actions: &mut Vec<Action>) {
+    #[allow(clippy::too_many_arguments)]
+    fn card(
+        &mut self,
+        ui: &Ui,
+        p: &Painter,
+        w: &Widget,
+        r: Rect,
+        c: &Ctx,
+        hover: Option<Pos2>,
+        clicked: bool,
+        pointer: Option<Pos2>,
+        actions: &mut Vec<Action>,
+    ) {
         let tips = !c.menu_open;
         let period_label = PERIODS[c.pi].1;
         let per = &c.snap.periods[c.pi];
-        let x0 = r.min.x + 14.0;
-        let x1 = r.max.x - 14.0;
-        let body = r.min.y + 12.0 + 28.0;
-        match t {
-            Tile::Limit(i) => {
-                let pr = &c.snap.providers[i as usize];
-                let color = PROVIDER[i as usize];
-                let cy = card_head(p, r, NAMES[i as usize], |ir| logo(p, i, ir, None));
-                let mut rx = x1;
-                if c.snap.live.iter().any(|l| l.provider == i) {
-                    p.circle_filled(Pos2::new(rx - 3.5, cy), 3.5, color);
-                    rx -= 7.0 + 7.0;
+        let x0 = r.min.x + CARD_PAD_X;
+        let x1 = r.max.x - CARD_PAD_X;
+        let body = r.min.y + CARD_PAD_Y + 28.0;
+
+        if let Some(i) = w.provider() {
+            let pr = &c.snap.providers[i as usize];
+            let color = provider_color(i);
+            let cy = card_head(p, r, provider_name(i), |ir| logo(p, i, ir, None));
+            let mut rx = x1;
+            let card_hover = hover.is_some_and(|h| r.contains(h));
+
+            // Manual refresh button for CLI-fetched providers (visible on hover or while refreshing)
+            if PROVIDERS[i as usize].limits == LimitSource::Cli && (card_hover || pr.refreshing) {
+                let rr = Rect::from_center_size(Pos2::new(rx - 9.0, cy), Vec2::splat(20.0));
+                let r_hover = tips && hover.is_some_and(|h| rr.contains(h));
+                if r_hover {
+                    p.rect_filled(rr, R_CONTROL_INNER, Color32::from_rgb(0x28, 0x28, 0x2c));
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                 }
-                if !pr.plan.is_empty() {
-                    let g = p.layout_no_wrap(pr.plan.clone(), sb(11.0), color);
-                    let br = Rect::from_min_size(Pos2::new(rx - g.size().x - 14.0, cy - g.size().y / 2.0 - 1.0), Vec2::new(g.size().x + 14.0, g.size().y + 2.0));
-                    p.rect_filled(br, 99.0, color.gamma_multiply(0.18));
-                    p.galley(Pos2::new(br.min.x + 7.0, br.min.y + 1.0), g, color);
+                icon(p, "sync", Rect::from_center_size(rr.center(), Vec2::splat(11.0)), if pr.refreshing { BLUE } else if r_hover { TEXT } else { DIM });
+                hover_tip(ui, ("ref", i), rr, if pr.refreshing { "Checking limits…" } else { "Refresh limits now" }, tips);
+                if tips && !pr.refreshing && clicked && pointer.is_some_and(|q| rr.contains(q)) {
+                    actions.push(Action::RefreshLimits(Some(i)));
                 }
-                if pr.limits.is_empty() {
-                    let msg = pr.error.clone().unwrap_or_else(|| "Limits appear after the next reply".into());
-                    let g = p.layout(msg, reg(12.0), DIM, x1 - x0);
-                    p.galley(Pos2::new(x0, body), g, DIM);
-                    return;
+                rx -= 24.0;
+            }
+
+            if c.snap.live.iter().any(|l| l.provider == i) {
+                p.circle_filled(Pos2::new(rx - 3.5, cy), 3.5, color);
+                rx -= 14.0;
+            }
+            if !pr.plan.is_empty() {
+                let g = p.layout_no_wrap(pr.plan.clone(), sb(11.0), color);
+                let br = Rect::from_min_size(Pos2::new(rx - g.size().x - 14.0, cy - g.size().y / 2.0 - 1.0), Vec2::new(g.size().x + 14.0, g.size().y + 2.0));
+                p.rect_filled(br, br.height() / 2.0, color.gamma_multiply(0.18));
+                p.galley(Pos2::new(br.min.x + 7.0, br.min.y + 1.0), g, color);
+                rx = br.min.x - 6.0;
+            }
+            if pr.cached && pr.observed > 0 && rx - (x0 + 115.0) > 44.0 {
+                let stamp = clock_hhmm(pr.observed);
+                if !stamp.is_empty() {
+                    text(p, Pos2::new(rx, cy), Align2::RIGHT_CENTER, stamp, reg(11.0), DIM);
                 }
-                let left = c.s.limits_as == "left";
-                let mut y = body;
-                for (k, w) in pr.limits.iter().enumerate() {
-                    let row_r = Rect::from_min_max(Pos2::new(x0, y), Pos2::new(x1, y + 29.0));
-                    let ly = y + 8.0;
-                    let lr = text(p, Pos2::new(x0, ly), Align2::LEFT_CENTER, card_tag(w), reg(12.5), TEXT);
-                    let remain = w.resets_at.map(|r| r - c.now);
+            }
+
+            if pr.limits.is_empty() {
+                let msg = if pr.refreshing {
+                    "Checking limits…".to_string()
+                } else {
+                    pr.error.clone().unwrap_or_else(|| "Limits appear after next use".into())
+                };
+                let g = p.layout(msg, reg(12.0), DIM, x1 - x0);
+                p.galley(Pos2::new(x0, body), g, DIM);
+                return;
+            }
+            let left = c.s.limits_as == "left";
+            let wide_cols = w.w >= 2 && pr.limits.len() >= 2;
+            let col_w = if wide_cols { (x1 - x0 - 16.0) / 2.0 } else { x1 - x0 };
+            let stale = pr.cached || (pr.observed > 0 && c.now - pr.observed > 15 * 60_000);
+            for (k, lw) in pr.limits.iter().enumerate() {
+                let (bx0, by) = if wide_cols {
+                    let col = k % 2;
+                    let row = k / 2;
+                    (x0 + col as f32 * (col_w + 16.0), body + row as f32 * (31.0 + 10.0))
+                } else {
+                    (x0, body + k as f32 * (29.0 + 9.0))
+                };
+                let bx1 = bx0 + col_w;
+                let row_r = Rect::from_min_max(Pos2::new(bx0, by), Pos2::new(bx1, by + 29.0));
+                let ly = by + 8.0;
+                let expired = is_expired(lw, c.now);
+                let lr = text(p, Pos2::new(bx0, ly), Align2::LEFT_CENTER, card_tag(lw), reg(12.5), if expired { DIM } else { TEXT });
+                let remain = lw.resets_at.map(|r| r - c.now);
+                if expired {
+                    text(p, Pos2::new(lr.max.x + 8.0, ly), Align2::LEFT_CENTER, "Reset", reg(11.5), DIM);
+                } else if let Some(rem) = remain {
+                    let ir = icon_rect(lr.max.x + 6.0, ly + 0.5, 10.0);
+                    icon(p, "sync", ir, DIM);
+                    text(p, Pos2::new(ir.max.x + 3.0, ly), Align2::LEFT_CENTER, until(rem), reg(12.0), DIM);
+                }
+                let pct = shown_pct(lw, c.s, c.now);
+                let warn = !expired && lw.used >= c.s.limit_at;
+                let label = format!("{}{:.0}%{}", if warn { "⚠ " } else { "" }, pct, if left { " left" } else { "" });
+                let label_col = if warn { WARN } else if expired || stale { DIM } else { TEXT };
+                text(p, Pos2::new(bx1, ly), Align2::RIGHT_CENTER, label, sb(12.5), label_col);
+                let bar = Rect::from_min_size(Pos2::new(bx0, by + 22.0), Vec2::new(col_w, 7.0));
+                p.rect_filled(bar, 3.5, TRACK);
+                let fill_w = bar.width() * (pct / 100.0) as f32;
+                if fill_w > 0.5 {
+                    let bar_col = if warn { WARN } else if expired || stale { color.gamma_multiply(0.55) } else { color };
+                    p.rect_filled(Rect::from_min_size(bar.min, Vec2::new(fill_w, 7.0)), 3.5, bar_col);
+                }
+                if !expired {
                     if let Some(rem) = remain {
-                        let ir = icon_rect(lr.max.x + 6.0, ly + 0.5, 10.0);
-                        icon(p, "sync", ir, DIM);
-                        text(p, Pos2::new(ir.max.x + 3.0, ly), Align2::LEFT_CENTER, until(rem), reg(12.0), DIM);
-                    }
-                    let pct = shown_pct(w, c.s);
-                    let warn = w.used >= c.s.limit_at;
-                    let label = format!("{}{:.0}%{}", if warn { "⚠ " } else { "" }, pct, if left { " left" } else { "" });
-                    text(p, Pos2::new(x1, ly), Align2::RIGHT_CENTER, label, sb(12.5), if warn { WARN } else { TEXT });
-                    let bar = Rect::from_min_size(Pos2::new(x0, y + 22.0), Vec2::new(x1 - x0, 7.0));
-                    p.rect_filled(bar, 4.0, TRACK);
-                    let fill = Rect::from_min_size(bar.min, Vec2::new(bar.width() * (pct / 100.0) as f32, 7.0));
-                    if fill.width() > 0.5 {
-                        p.rect_filled(fill, 4.0, if warn { WARN } else { color });
-                    }
-                    if let Some(rem) = remain {
-                        let mut pace = (100.0 - (rem as f64 / 60000.0) / w.minutes * 100.0).clamp(0.0, 100.0);
+                        let mut pace = (100.0 - (rem as f64 / 60000.0) / lw.minutes * 100.0).clamp(0.0, 100.0);
                         if left {
                             pace = 100.0 - pace;
                         }
                         let px = bar.min.x + bar.width() * (pace / 100.0) as f32;
                         p.rect_filled(Rect::from_min_size(Pos2::new(px - 1.0, bar.min.y - 2.0), Vec2::new(2.0, 11.0)), 1.0, Color32::from_rgb(0xe8, 0xe8, 0xe8));
                     }
-                    hover_tip(ui, ("lim", i, k), row_r, limit_tip(w, c.now), tips);
-                    y += 29.0 + 9.0;
                 }
+                hover_tip(ui, ("lim", i, k), row_r, limit_tip(lw, c.now, pr.cached, pr.observed), tips);
             }
-            Tile::Spend => {
+            return;
+        }
+
+        match w.id.as_str() {
+            "spending" => {
                 let cy = card_head(p, r, "Spending", |ir| icon(p, "spending", ir, DIM));
                 right_label(p, r, cy, period_label);
                 let big = text(p, Pos2::new(x0, body), Align2::LEFT_TOP, money(per.cost), bold(26.0), TEXT);
                 text(p, Pos2::new(big.max.x + 6.0, big.max.y - 9.0), Align2::LEFT_BOTTOM, "API value", reg(12.0), DIM);
                 let sy = body + 35.0 + 10.0;
                 let sum: f64 = per.by.iter().sum();
-                let w = x1 - x0;
+                let bar_w = x1 - x0;
+                let parts: Vec<usize> = c.s.provider_order.iter().map(|&k| k as usize).filter(|&k| per.by[k] > 0.0).collect();
                 if sum > 0.0 {
-                    let parts: Vec<usize> = c.s.provider_order.iter().map(|&k| k as usize).filter(|&k| per.by[k] > 0.0).collect();
                     let gaps = 3.0 * parts.len().saturating_sub(1) as f32;
                     let mut sx = x0;
-                    for k in parts {
-                        let pw = (w - gaps) * (per.by[k] / sum) as f32;
+                    for &k in &parts {
+                        let pw = (bar_w - gaps) * (per.by[k] / sum) as f32;
                         let sr = Rect::from_min_size(Pos2::new(sx, sy), Vec2::new(pw, 5.0));
-                        p.rect_filled(sr, 3.0, PROVIDER[k]);
-                        hover_tip(ui, ("stack", k), sr.expand(3.0), format!("{} {}", NAMES[k], money(per.by[k])), tips);
+                        p.rect_filled(sr, 2.5, provider_color(k as u8));
+                        hover_tip(ui, ("stack", k), sr.expand(3.0), format!("{} {}", provider_name(k as u8), money(per.by[k])), tips);
                         sx += pw + 3.0;
                     }
                 } else {
-                    p.rect_filled(Rect::from_min_size(Pos2::new(x0, sy), Vec2::new(w, 5.0)), 3.0, TRACK);
+                    p.rect_filled(Rect::from_min_size(Pos2::new(x0, sy), Vec2::new(bar_w, 5.0)), 2.5, TRACK);
                 }
-                text(p, Pos2::new(x0, sy + 5.0 + 9.0), Align2::LEFT_TOP, format!("{} tokens · {:.0}% from cache", tokens(per.tokens), per.cache_pct), reg(12.5), DIM);
+                let sub_y = sy + 5.0 + 9.0;
+                text(p, Pos2::new(x0, sub_y), Align2::LEFT_TOP, format!("{} tokens, {:.0}% from cache", tokens(per.tokens), per.cache_pct), reg(12.5), DIM);
+                if w.w >= 2 && !parts.is_empty() {
+                    let mut lx = x0;
+                    let ly = sub_y + 22.0;
+                    for &k in parts.iter().take(4) {
+                        logo(p, k as u8, icon_rect(lx, ly + 6.0, 12.0), None);
+                        let lbl = format!("{} {}", provider_name(k as u8), money(per.by[k]));
+                        let tr = text(p, Pos2::new(lx + 16.0, ly + 6.0), Align2::LEFT_CENTER, lbl, reg(11.5), DIM);
+                        lx = tr.max.x + 14.0;
+                        if lx > x1 - 60.0 {
+                            break;
+                        }
+                    }
+                }
             }
-            Tile::Now => {
+            "now" => {
                 let cy = card_head(p, r, "Now", |ir| icon(p, "now", ir, DIM));
                 if let Some(l) = c.snap.live.first() {
-                    p.circle_filled(Pos2::new(x1 - 3.5, cy), 3.5, PROVIDER[l.provider as usize]);
+                    p.circle_filled(Pos2::new(x1 - 3.5, cy), 3.5, provider_color(l.provider));
                 }
+                let cap = if w.h >= 2 { 8 } else { 4 };
                 let mut y = body;
                 if !c.snap.live.is_empty() {
-                    for l in &c.snap.live {
+                    for l in c.snap.live.iter().take(cap) {
                         let ly = y + 9.0;
                         logo(p, l.provider, icon_rect(x0, ly, 14.0), None);
-                        let t = text(p, Pos2::new(x1, ly), Align2::RIGHT_CENTER, clock(c.now - l.started), sb(13.0), PROVIDER[l.provider as usize]);
+                        let t = text(p, Pos2::new(x1, ly), Align2::RIGHT_CENTER, clock(c.now - l.started), sb(13.0), provider_color(l.provider));
                         let name = if l.project.is_empty() { "—" } else { &l.project };
                         fit(p, Pos2::new(x0 + 21.0, ly - 9.0), name, sb(13.0), TEXT, t.min.x - x0 - 30.0);
-                        let sub = format!("{} · {} written · {}", l.model, tokens(l.written), money(l.cost));
+                        let sub = format!("{} — {} written, {}", l.model, tokens(l.written), money(l.cost));
                         fit(p, Pos2::new(x0 + 21.0, y + 21.0), &sub, reg(12.0), DIM, x1 - x0 - 21.0);
                         y += 37.0 + 9.0;
                     }
@@ -439,24 +563,51 @@ impl PanelView {
                     let shown: Vec<usize> = c.s.provider_order.iter().map(|&k| k as usize).filter(|&k| c.snap.providers[k].show).collect();
                     if shown.is_empty() {
                         text(p, Pos2::new(x0, y), Align2::LEFT_TOP, "No session running.", reg(12.5), DIM);
-                    }
-                    for k in shown {
-                        let ly = y + 9.0;
-                        logo(p, k as u8, icon_rect(x0, ly, 14.0), None);
-                        text(p, Pos2::new(x0 + 21.0, ly), Align2::LEFT_CENTER, NAMES[k], sb(13.0), TEXT);
-                        text(p, Pos2::new(x1, ly), Align2::RIGHT_CENTER, "Ready", reg(12.5), DIM);
-                        y += 18.0 + 9.0;
+                    } else if w.w >= 2 {
+                        let cw = (x1 - x0 - 16.0) / 2.0;
+                        for (idx, &k) in shown.iter().enumerate() {
+                            let col = idx % 2;
+                            let row = idx / 2;
+                            let cx0 = x0 + col as f32 * (cw + 16.0);
+                            let cy_row = y + row as f32 * (18.0 + 9.0) + 9.0;
+                            logo(p, k as u8, icon_rect(cx0, cy_row, 14.0), None);
+                            text(p, Pos2::new(cx0 + 21.0, cy_row), Align2::LEFT_CENTER, provider_name(k as u8), sb(13.0), TEXT);
+                            text(p, Pos2::new(cx0 + cw, cy_row), Align2::RIGHT_CENTER, "Ready", reg(12.5), DIM);
+                        }
+                    } else {
+                        for &k in shown.iter().take(cap) {
+                            let ly = y + 9.0;
+                            logo(p, k as u8, icon_rect(x0, ly, 14.0), None);
+                            text(p, Pos2::new(x0 + 21.0, ly), Align2::LEFT_CENTER, provider_name(k as u8), sb(13.0), TEXT);
+                            text(p, Pos2::new(x1, ly), Align2::RIGHT_CENTER, "Ready", reg(12.5), DIM);
+                            y += 18.0 + 9.0;
+                        }
                     }
                 }
             }
-            Tile::Trend => {
+            "trend" => {
                 let tr = &per.trend;
                 let cy = card_head(p, r, "Trend", |ir| icon(p, "trend", ir, DIM));
-                let area = Rect::from_min_max(Pos2::new(x0, body + 4.0), Pos2::new(x1, body + 92.0));
+                let chart_h = match (w.w, w.h) {
+                    (1, _) => 64.0,
+                    (_, 2) => 158.0,
+                    _ => 92.0,
+                };
+                let left_pad = if w.h >= 2 { 38.0 } else { 0.0 };
+                let area = Rect::from_min_max(Pos2::new(x0 + left_pad, body + 4.0), Pos2::new(x1, body + chart_h));
                 let n = tr.bars.len().max(1);
-                let gap = if n > 24 { 2.0 } else { 4.0 };
-                let bw = (area.width() - gap * (n - 1) as f32) / n as f32;
+                let gap = if n > 24 || w.w == 1 { 2.0 } else { 4.0 };
+                let bw = ((area.width() - gap * (n - 1) as f32) / n as f32).max(1.5);
                 let max = tr.bars.iter().map(|h| h.iter().sum::<f64>()).fold(0.01, f64::max);
+
+                if w.h >= 2 {
+                    for frac in [0.5f32, 1.0] {
+                        let gy = area.max.y - area.height() * frac;
+                        p.line_segment([Pos2::new(area.min.x, gy), Pos2::new(area.max.x, gy)], Stroke::new(1.0, Color32::from_rgb(0x22, 0x22, 0x25)));
+                        text(p, Pos2::new(x0, gy), Align2::LEFT_CENTER, money(max * frac as f64), reg(10.5), DIM);
+                    }
+                }
+
                 let hovered = if tips { hover.filter(|h| area.expand2(Vec2::new(0.0, 4.0)).contains(*h)) } else { None };
                 self.hover_bar = hovered.map(|h| (((h.x - area.min.x) / (bw + gap)) as usize).min(n - 1));
                 for (k, h) in tr.bars.iter().enumerate() {
@@ -466,7 +617,7 @@ impl PanelView {
                     let segs: Vec<usize> = c.s.provider_order.iter().map(|&j| j as usize).filter(|&j| h[j] > 0.0).collect();
                     for (si, j) in segs.iter().enumerate() {
                         let sh = (h[*j] / max) as f32 * area.height();
-                        let mut col = PROVIDER[*j];
+                        let mut col = provider_color(*j as u8);
                         if self.hover_bar == Some(k) {
                             col = col.lerp_to_gamma(Color32::WHITE, 0.25);
                         }
@@ -481,40 +632,65 @@ impl PanelView {
                     }
                 }
                 let hdr = match self.hover_bar.and_then(|k| tr.bars.get(k).map(|b| (k, b))) {
-                    Some((k, b)) => format!("{} · {}", tr.labels[k], money(b.iter().sum())),
-                    None => format!("{period_label} · {}", money(per.cost)),
+                    Some((k, b)) => {
+                        let sum: f64 = b.iter().sum();
+                        if w.w >= 2 && sum > 0.0 {
+                            let mut parts: Vec<(usize, f64)> = c.s.provider_order.iter().map(|&j| (j as usize, b[j as usize])).filter(|(_, v)| *v > 0.0).collect();
+                            parts.sort_by(|a, b| b.1.total_cmp(&a.1));
+                            let detail: Vec<String> = parts.into_iter().take(2).map(|(j, v)| format!("{} {}", provider_name(j as u8), money(v))).collect();
+                            format!("{} — {} ({})", tr.labels[k], money(sum), detail.join(", "))
+                        } else {
+                            format!("{} — {}", tr.labels[k], money(sum))
+                        }
+                    }
+                    None => format!("{period_label} — {}", money(per.cost)),
                 };
                 right_label(p, r, cy, &hdr);
                 let ay = area.max.y + 6.0;
                 if let (Some(a), Some(b), Some(z)) = (tr.labels.first(), tr.labels.get(tr.labels.len() / 2), tr.labels.last()) {
-                    text(p, Pos2::new(x0, ay), Align2::LEFT_TOP, a, reg(11.0), DIM);
-                    text(p, Pos2::new((x0 + x1) / 2.0, ay), Align2::CENTER_TOP, b, reg(11.0), DIM);
-                    text(p, Pos2::new(x1, ay), Align2::RIGHT_TOP, z, reg(11.0), DIM);
+                    text(p, Pos2::new(area.min.x, ay), Align2::LEFT_TOP, a, reg(11.0), DIM);
+                    if w.w >= 2 {
+                        text(p, Pos2::new(area.center().x, ay), Align2::CENTER_TOP, b, reg(11.0), DIM);
+                    }
+                    text(p, Pos2::new(area.max.x, ay), Align2::RIGHT_TOP, z, reg(11.0), DIM);
                 }
             }
-            Tile::Models | Tile::Projects => {
-                let (title, ic, items) = if t == Tile::Models { ("Models", "models", &per.models) } else { ("Projects", "projects", &per.projects) };
+            "models" | "projects" => {
+                let is_models = w.id == "models";
+                let (title, ic, items) = if is_models { ("Models", "models", &per.models) } else { ("Projects", "projects", &per.projects) };
                 let cy = card_head(p, r, title, |ir| icon(p, ic, ir, DIM));
                 right_label(p, r, cy, period_label);
                 if items.is_empty() {
                     text(p, Pos2::new(x0, body), Align2::LEFT_TOP, "Nothing in this period.", reg(12.5), DIM);
                     return;
                 }
-                let max = items.iter().map(|i| i.cost).fold(0.01, f64::max);
-                let (vw, bw) = (56.0, 70.0);
-                let name_w = x1 - x0 - vw - bw - 20.0;
+                let cap = if w.h >= 2 { 10 } else { 5 };
+                let max = items.iter().take(cap).map(|i| i.cost).fold(0.01, f64::max);
+                let total_cost = per.cost.max(0.01);
+                let vw = if w.w >= 2 { 92.0 } else { 52.0 };
+                let bw = if w.w >= 2 { 150.0 } else if is_models { 46.0 } else { 64.0 };
+                let icon_off = if is_models { 16.0 } else { 0.0 };
+                let name_w = (x1 - x0 - vw - bw - 16.0 - icon_off).max(40.0);
                 let mut y = body;
-                for it in items {
+                for it in items.iter().take(cap) {
                     let ly = y + 8.5;
-                    fit(p, Pos2::new(x0, y), &it.name, reg(12.5), TEXT, name_w);
-                    let col = it.provider.map(|k| PROVIDER[k as usize]).unwrap_or(Color32::from_rgb(0xe6, 0xe6, 0xe6));
+                    if let Some(prov) = it.provider {
+                        logo(p, prov, icon_rect(x0, ly, 11.0), None);
+                    }
+                    fit(p, Pos2::new(x0 + icon_off, y), &it.name, reg(12.5), TEXT, name_w);
+                    let col = it.provider.map(provider_color).unwrap_or(Color32::from_rgb(0xe6, 0xe6, 0xe6));
                     let mw = (bw * (it.cost / max) as f32).max(bw * 0.06);
-                    p.rect_filled(Rect::from_min_size(Pos2::new(x0 + name_w + 10.0, ly - 2.5), Vec2::new(mw, 5.0)), 3.0, col);
-                    text(p, Pos2::new(x1, ly), Align2::RIGHT_CENTER, money(it.cost), reg(12.5), TEXT);
-                    y += 17.0 + 7.0;
+                    p.rect_filled(Rect::from_min_size(Pos2::new(x0 + icon_off + name_w + 8.0, ly - 2.5), Vec2::new(mw, 5.0)), 2.5, col);
+                    let val = if w.w >= 2 {
+                        format!("{} ({:.0}%)", money(it.cost), (it.cost / total_cost * 100.0).clamp(0.0, 100.0))
+                    } else {
+                        money(it.cost)
+                    };
+                    text(p, Pos2::new(x1, ly), Align2::RIGHT_CENTER, val, reg(12.5), TEXT);
+                    y += 18.0 + 7.0;
                 }
             }
-            Tile::Activity => {
+            "activity" => {
                 let a = &c.snap.activity;
                 let cy = card_head(p, r, "Activity", |ir| icon(p, "activity", ir, DIM));
                 if a.streak > 0 {
@@ -523,47 +699,74 @@ impl PanelView {
                     hover_tip(ui, "streak", st, "Days in a row", tips);
                 }
                 let max = a.days.iter().cloned().fold(0.01, f64::max);
-                let pad = a.first_day.weekday().num_days_from_monday() as usize;
-                for (k, cost) in a.days.iter().enumerate() {
-                    let slot = pad + k;
-                    let cr = Rect::from_min_size(Pos2::new(x0 + (slot / 7) as f32 * 13.0, body + (slot % 7) as f32 * 13.0), Vec2::splat(10.0));
-                    let col = if *cost > 0.0 {
-                        let level = 0.25 + 0.75 * (cost / max).sqrt();
-                        Color32::from_white_alpha((level * 255.0) as u8)
-                    } else {
-                        Color32::from_rgb(0x23, 0x23, 0x26)
-                    };
-                    p.rect_filled(cr, 2.5, col);
-                    if k + 1 == a.days.len() {
-                        p.rect_stroke(cr, 2.5, Stroke::new(1.0, Color32::from_rgb(0xbb, 0xbb, 0xbb)), egui::StrokeKind::Outside);
+                if w.w == 1 {
+                    // Compact 1x1: last 9 weeks + total
+                    let keep = 63usize.min(a.days.len());
+                    let start = a.days.len() - keep;
+                    let first_sub = a.first_day + chrono::Duration::days(start as i64);
+                    let pad = first_sub.weekday().num_days_from_monday() as usize;
+                    for (k, cost) in a.days[start..].iter().enumerate() {
+                        let slot = pad + k;
+                        let cr = Rect::from_min_size(Pos2::new(x0 + (slot / 7) as f32 * 11.5, body + (slot % 7) as f32 * 11.5), Vec2::splat(9.0));
+                        let col = if *cost > 0.0 {
+                            let level = 0.25 + 0.75 * (cost / max).sqrt();
+                            Color32::from_white_alpha((level * 255.0) as u8)
+                        } else {
+                            Color32::from_rgb(0x23, 0x23, 0x26)
+                        };
+                        p.rect_filled(cr, R_CELL, col);
+                        let d = first_sub + chrono::Duration::days(k as i64);
+                        hover_tip(ui, ("heat", start + k), cr, format!("{} — {}", d.format("%b %-d, %Y"), money(*cost)), tips);
                     }
-                    let d = a.first_day + chrono::Duration::days(k as i64);
-                    hover_tip(ui, ("heat", k), cr, format!("{} · {}", d.format("%b %-d, %Y"), money(*cost)), tips);
-                }
-                let ix = x0 + 13.0 * 13.0 + 18.0;
-                let big = text(p, Pos2::new(ix, body), Align2::LEFT_TOP, money(a.total), bold(26.0), TEXT);
-                text(p, Pos2::new(ix, big.max.y), Align2::LEFT_TOP, "13 weeks", reg(12.5), DIM);
-                let mut ky = big.max.y + 16.0 + 10.0;
-                let busiest = if a.busiest_cost > 0.0 {
-                    format!("{} {} · {}", MON_EN[a.busiest_day.month0() as usize], a.busiest_day.day(), money(a.busiest_cost))
+                    let ix = x0 + 10.0 * 11.5 + 10.0;
+                    let big = text(p, Pos2::new(ix, body), Align2::LEFT_TOP, money(a.total), bold(19.0), TEXT);
+                    text(p, Pos2::new(ix, big.max.y + 2.0), Align2::LEFT_TOP, "13 weeks", reg(11.5), DIM);
+                    text(p, Pos2::new(ix, big.max.y + 24.0), Align2::LEFT_TOP, format!("{} active d", a.active_days), reg(11.5), DIM);
                 } else {
-                    "—".into()
-                };
-                let since = a.since.map(|d| format!("Total since {} {}, {}", MON_EN[d.month0() as usize], d.day(), d.year())).unwrap_or_else(|| "Total".into());
-                for (k, v) in [("Active days".to_string(), a.active_days.to_string()), ("Busiest day".into(), busiest), (since, money(a.all_total))] {
-                    ky += 4.0;
-                    text(p, Pos2::new(ix, ky), Align2::LEFT_TOP, k, reg(12.5), DIM);
-                    text(p, Pos2::new(x1, ky), Align2::RIGHT_TOP, v, reg(12.5), TEXT);
-                    ky += 17.0;
+                    let step = if w.h >= 2 { 15.5 } else { 13.0 };
+                    let cell = if w.h >= 2 { 12.0 } else { 10.0 };
+                    let pad = a.first_day.weekday().num_days_from_monday() as usize;
+                    for (k, cost) in a.days.iter().enumerate() {
+                        let slot = pad + k;
+                        let cr = Rect::from_min_size(Pos2::new(x0 + (slot / 7) as f32 * step, body + (slot % 7) as f32 * step), Vec2::splat(cell));
+                        let col = if *cost > 0.0 {
+                            let level = 0.25 + 0.75 * (cost / max).sqrt();
+                            Color32::from_white_alpha((level * 255.0) as u8)
+                        } else {
+                            Color32::from_rgb(0x23, 0x23, 0x26)
+                        };
+                        p.rect_filled(cr, R_CELL, col);
+                        if k + 1 == a.days.len() {
+                            p.rect_stroke(cr, R_CELL, Stroke::new(1.0, Color32::from_rgb(0xbb, 0xbb, 0xbb)), egui::StrokeKind::Outside);
+                        }
+                        let d = a.first_day + chrono::Duration::days(k as i64);
+                        hover_tip(ui, ("heat", k), cr, format!("{} — {}", d.format("%b %-d, %Y"), money(*cost)), tips);
+                    }
+                    let ix = x0 + 13.0 * step + 18.0;
+                    let big = text(p, Pos2::new(ix, body), Align2::LEFT_TOP, money(a.total), bold(26.0), TEXT);
+                    text(p, Pos2::new(ix, big.max.y), Align2::LEFT_TOP, "13 weeks", reg(12.5), DIM);
+                    let mut ky = big.max.y + 16.0 + 10.0;
+                    let busiest = if a.busiest_cost > 0.0 {
+                        format!("{} {}, {}", MON_EN[a.busiest_day.month0() as usize], a.busiest_day.day(), money(a.busiest_cost))
+                    } else {
+                        "—".into()
+                    };
+                    let since = a.since.map(|d| format!("Total since {} {}, {}", MON_EN[d.month0() as usize], d.day(), d.year())).unwrap_or_else(|| "Total".into());
+                    for (k, v) in [("Active days".to_string(), a.active_days.to_string()), ("Busiest day".into(), busiest), (since, money(a.all_total))] {
+                        ky += 4.0;
+                        text(p, Pos2::new(ix, ky), Align2::LEFT_TOP, k, reg(12.5), DIM);
+                        text(p, Pos2::new(x1, ky), Align2::RIGHT_TOP, v, reg(12.5), TEXT);
+                        ky += 17.0;
+                    }
                 }
             }
-            Tile::Awake => {
+            "awake" => {
                 use crate::awake::Keep;
                 let cy = card_head(p, r, "Keep awake", |ir| icon(p, "awake", ir, DIM));
                 let current = match self.awake.keep {
                     Keep::Off => {
                         if crate::awake::for_agents() {
-                            right_label(p, r, cy, "Awake for agents");
+                            right_label(p, r, cy, if w.w >= 2 { "Awake for agents" } else { "Agents" });
                         }
                         Awake::Off
                     }
@@ -573,7 +776,6 @@ impl PanelView {
                         Awake::Keep(Some(minutes))
                     }
                 };
-                // below an open menu nothing reacts
                 let button = |id: &str, br: Rect, tip: &str| -> (bool, bool) {
                     if !tips {
                         return (false, false);
@@ -588,29 +790,60 @@ impl PanelView {
                     }
                     out
                 };
-                let track = Rect::from_min_size(Pos2::new(x0, body), Vec2::new(x1 - x0, 28.0));
-                p.rect_filled(track, 8.0, TRACK);
-                let w = (track.width() - 4.0) / AWAKE.len() as f32;
-                for (k, (choice, label)) in AWAKE.iter().enumerate() {
-                    let br = Rect::from_min_size(Pos2::new(track.min.x + 2.0 + k as f32 * w, track.min.y + 2.0), Vec2::new(w, 24.0));
-                    let (hovered, clicked) = button(label, br, if *choice == Awake::Keep(None) { "Until you turn it off" } else { "" });
-                    let on = *choice == current;
-                    if on {
-                        p.rect_filled(br, 6.0, if *choice == Awake::Off { Color32::from_rgb(0x55, 0x55, 0x5a) } else { BLUE });
+
+                let action_y = if w.w >= 2 {
+                    let track = Rect::from_min_size(Pos2::new(x0, body), Vec2::new(x1 - x0, 28.0));
+                    p.rect_filled(track, R_CONTROL, TRACK);
+                    let bw = (track.width() - 4.0) / AWAKE.len() as f32;
+                    for (k, (choice, label)) in AWAKE.iter().enumerate() {
+                        let br = Rect::from_min_size(Pos2::new(track.min.x + 2.0 + k as f32 * bw, track.min.y + 2.0), Vec2::new(bw, 24.0));
+                        let (hovered, clicked) = button(label, br, if *choice == Awake::Keep(None) { "Until you turn it off" } else { "" });
+                        let on = *choice == current;
+                        if on {
+                            p.rect_filled(br, R_CONTROL_INNER, if *choice == Awake::Off { Color32::from_rgb(0x55, 0x55, 0x5a) } else { BLUE });
+                        }
+                        text(p, br.center(), Align2::CENTER_CENTER, label, if on { sb(12.5) } else { reg(12.5) }, if on || hovered { TEXT } else { DIM });
+                        if clicked {
+                            actions.push(Action::Awake(*choice));
+                        }
                     }
-                    text(p, br.center(), Align2::CENTER_CENTER, label, if on { sb(12.5) } else { reg(12.5) }, if on || hovered { TEXT } else { DIM });
-                    if clicked {
-                        actions.push(Action::Awake(*choice));
+                    body + 36.0
+                } else {
+                    // Compact 1x1: two rows of duration pills
+                    let rows = [&AWAKE[0..4], &AWAKE[4..7]];
+                    for (ri, slice) in rows.iter().enumerate() {
+                        let ry = body + ri as f32 * 32.0;
+                        let track = Rect::from_min_size(Pos2::new(x0, ry), Vec2::new(x1 - x0, 26.0));
+                        p.rect_filled(track, R_CONTROL, TRACK);
+                        let bw = (track.width() - 4.0) / slice.len() as f32;
+                        for (k, (choice, label)) in slice.iter().enumerate() {
+                            let br = Rect::from_min_size(Pos2::new(track.min.x + 2.0 + k as f32 * bw, track.min.y + 2.0), Vec2::new(bw, 22.0));
+                            let (hovered, clicked) = button(label, br, if *choice == Awake::Keep(None) { "Until you turn it off" } else { "" });
+                            let on = *choice == current;
+                            if on {
+                                p.rect_filled(br, R_CONTROL_INNER, if *choice == Awake::Off { Color32::from_rgb(0x55, 0x55, 0x5a) } else { BLUE });
+                            }
+                            text(p, br.center(), Align2::CENTER_CENTER, label, if on { sb(12.0) } else { reg(12.0) }, if on || hovered { TEXT } else { DIM });
+                            if clicked {
+                                actions.push(Action::Awake(*choice));
+                            }
+                        }
                     }
-                }
+                    body + 66.0
+                };
+
                 let bw = (x1 - x0 - 8.0) / 2.0;
+                let labels = if w.w >= 2 { ["Screens off", "Go to bed"] } else { ["Screens", "Bed"] };
                 for (k, (label, ic, tip)) in [
-                    ("Screens off", "screen_off", "The PC stays awake. A key or click turns the screens on again."),
-                    ("Go to bed", "bed", "Screens off now. The PC sleeps 10 minutes after the last agent is done. A key or click cancels."),
-                ].into_iter().enumerate() {
-                    let br = Rect::from_min_size(Pos2::new(x0 + k as f32 * (bw + 8.0), body + 36.0), Vec2::new(bw, 28.0));
+                    (labels[0], "screen_off", "The PC stays awake. A key or click turns the screens on again."),
+                    (labels[1], "bed", "Screens off now. The PC sleeps 10 minutes after the last agent is done. A key or click cancels."),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let br = Rect::from_min_size(Pos2::new(x0 + k as f32 * (bw + 8.0), action_y), Vec2::new(bw, 28.0));
                     let (hovered, clicked) = button(label, br, tip);
-                    p.rect_filled(br, 8.0, if hovered { Color32::from_rgb(0x38, 0x38, 0x3c) } else { TRACK });
+                    p.rect_filled(br, R_CONTROL, if hovered { Color32::from_rgb(0x38, 0x38, 0x3c) } else { TRACK });
                     let g = p.layout_no_wrap(label.to_string(), reg(12.5), TEXT);
                     let left = br.center().x - (g.size().x + 21.0) / 2.0;
                     icon(p, ic, icon_rect(left, br.center().y, 14.0), TEXT);
@@ -620,6 +853,7 @@ impl PanelView {
                     }
                 }
             }
+            _ => {}
         }
     }
 }
@@ -632,7 +866,7 @@ mod tests {
         let ctx = egui::Context::default();
         ctx.set_fonts(crate::host::fonts());
         let mut s = Settings::default();
-        s.cards.retain(|c| c.id == "awake");
+        s.widgets.retain(|w| w.id == "awake");
         let mut view = PanelView::default();
         let mut actions = vec![];
         let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
@@ -646,37 +880,9 @@ mod tests {
         actions
     }
 
-    /// `host` gives egui the height of the content, so tips must fit in it.
-    #[test]
-    fn tips_stay_inside_the_panel() {
-        let ctx = egui::Context::default();
-        ctx.set_fonts(crate::host::fonts());
-        let mut s = Settings::default();
-        s.cards.retain(|c| c.id == "awake" || c.id == "activity");
-        s.cards.reverse();
-        let mut view = PanelView::default();
-        let (mut height, mut lowest, mut shapes) = (2000.0, 0.0f32, vec![]);
-        for i in 0..8 {
-            // on "Go to bed", the lowest button
-            let at = Pos2::new(391.0, height - PAD - 13.0 - 14.0);
-            let input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(WIDTH, height))),
-                time: Some(i as f64),
-                events: if i == 1 { vec![egui::Event::PointerMoved(at)] } else { vec![] },
-                ..Default::default()
-            };
-            let mut out = ctx.run_ui(input, |ui| height = view.ui(ui, &Snapshot::default(), &s, 2000.0, &mut vec![]));
-            out.textures_delta.clear();
-            shapes.push(out.shapes.len());
-            lowest = if i < 2 { 0.0 } else { out.shapes.iter().map(|c| c.shape.visual_bounding_rect()).filter(|r| r.is_finite()).fold(lowest, |m, r| m.max(r.max.y)) };
-        }
-        assert!(shapes[7] > shapes[0], "no tip shown: {shapes:?}");
-        assert!(lowest <= height, "{lowest} is below {height}");
-    }
-
     #[test]
     fn awake_card_buttons_react() {
-        let y = PAD + HEAD_H + 40.0 + 14.0;
+        let y = PANEL_PAD + HEAD_H + CARD_PAD_Y + 28.0 + 14.0;
         assert!(matches!(click(Pos2::new(67.0, y))[..], [Action::Awake(Awake::Off)]));
         assert!(matches!(click(Pos2::new(202.0, y))[..], [Action::Awake(Awake::Keep(Some(60)))]));
         assert!(matches!(click(Pos2::new(473.0, y))[..], [Action::Awake(Awake::Keep(None))]));

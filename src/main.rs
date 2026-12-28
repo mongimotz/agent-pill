@@ -6,12 +6,14 @@ mod awake;
 mod gfx;
 mod history;
 mod host;
+mod layout;
 mod limits;
 mod logos;
 mod look;
 mod panel;
 mod pill;
 mod prices;
+mod providers;
 #[cfg(feature = "screenshots")]
 mod screenshots;
 mod settings;
@@ -22,17 +24,19 @@ mod usage;
 
 use chrono::{Local, NaiveDate};
 use history::Days;
-use host::Win;
+use host::{WarmUi, Win};
 use look::*;
 use pill::Seg;
+use providers::{LimitSource, CLAUDE, CODEX, N, PROVIDERS};
 use settings::Settings;
 use stats::{Live, Prov, Snapshot};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
-use usage::{LimitWindow, Scanner, Turn, ANTIGRAVITY, CLAUDE, IDLE_TURN_MS, N, OPENCODE};
+use usage::{LimitWindow, Scanner, Turn, IDLE_TURN_MS};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const POLL: Duration = Duration::from_secs(2);
@@ -44,7 +48,7 @@ const APP_ID: &str = "ch.mongimotz.agent-pill";
 struct PillData {
     ready: bool,
     live: Vec<(u8, i64, u64, f64)>, // provider, started, written, cost
-    limits: Vec<(u8, Vec<LimitWindow>)>,
+    limits: Vec<(u8, Vec<LimitWindow>, bool, i64)>, // provider, windows, cached, observed
     today_cost: f64,
 }
 
@@ -59,23 +63,56 @@ struct PillRect {
     taskbar: taskbar::Rect,
 }
 
-#[derive(Default)]
 struct Shared {
     snapshot: Arc<Snapshot>,
     pill: PillData,
     pill_rect: Option<PillRect>,
     settings: Settings,
     settings_changed: bool,
-    claude_limits: limits::PlanLimits,
-    claude_limits_due: bool,
-    agy_limits: limits::PlanLimits,
-    agy_limits_due: bool,
+    limits: [limits::PlanLimits; N],
+    limits_refreshing: [bool; N],
+    limits_failures: [u32; N],
+    /// Whether a provider has had real activity since app launch (enables lazy limit checks).
+    limits_activated: [bool; N],
+    /// Last log activity timestamp (ms) per provider since boot.
+    limits_last_active: [i64; N],
+    /// Pending limit fetch request (true = manual/forced, bypasses activation & cooldown).
+    limits_want: [Option<bool>; N],
     panel_open: bool,
     save_now: bool,
     saved: bool,
 }
 
+impl Default for Shared {
+    fn default() -> Self {
+        Shared {
+            snapshot: Arc::new(Snapshot::default()),
+            pill: PillData::default(),
+            pill_rect: None,
+            settings: Settings::default(),
+            settings_changed: false,
+            limits: std::array::from_fn(|_| limits::PlanLimits::default()),
+            limits_refreshing: [false; N],
+            limits_failures: [0; N],
+            limits_activated: [false; N],
+            limits_last_active: [0; N],
+            limits_want: [None; N],
+            panel_open: false,
+            save_now: false,
+            saved: false,
+        }
+    }
+}
+
 type State = Arc<Mutex<Shared>>;
+type Wake = Arc<(Mutex<u64>, Condvar)>;
+
+fn wake_limits(wake: &Wake) {
+    let (m, cv) = &**wake;
+    let mut g = m.lock().unwrap();
+    *g = g.wrapping_add(1);
+    cv.notify_all();
+}
 
 fn capitalize(s: &str) -> String {
     let mut c = s.chars();
@@ -84,15 +121,18 @@ fn capitalize(s: &str) -> String {
 
 // ---------------------------------------------------------------- pill content
 
-fn limit_gauge(provider: u8, ws: &[LimitWindow], s: &Settings, live: bool) -> Option<Seg> {
+fn limit_gauge(provider: u8, ws: &[LimitWindow], s: &Settings, live: bool, stale: bool, now: i64) -> Option<Seg> {
     let (primary, secondary) = pill_windows(ws, &s.limit_focus)?;
+    let p_exp = is_expired(primary, now);
+    let s_exp = secondary.is_some_and(|w| is_expired(w, now));
     Some(Seg::Gauge {
         provider,
-        primary_pct: shown_pct(primary, s).round().clamp(0.0, 100.0) as u8,
-        primary_warn: primary.used >= s.limit_at,
-        secondary_pct: secondary.map(|w| shown_pct(w, s).round().clamp(0.0, 100.0) as u8),
-        secondary_warn: secondary.is_some_and(|w| w.used >= s.limit_at),
+        primary_pct: shown_pct(primary, s, now).round().clamp(0.0, 100.0) as u8,
+        primary_warn: !p_exp && primary.used >= s.limit_at,
+        secondary_pct: secondary.map(|w| shown_pct(w, s, now).round().clamp(0.0, 100.0) as u8),
+        secondary_warn: secondary.is_some_and(|w| !s_exp && w.used >= s.limit_at),
         live,
+        dimmed: stale || p_exp,
     })
 }
 
@@ -105,7 +145,14 @@ fn pill_segments(s: &Settings, d: &PillData) -> Vec<Seg> {
     if s.pill_live && !d.live.is_empty() {
         let (p, started, written, cost) = d.live[0];
         let color = pill::provider_rgb(p);
-        let limit = d.limits.iter().find(|(q, _)| *q == p).and_then(|(_, ws)| limit_gauge(p, ws, s, true));
+        let limit = d
+            .limits
+            .iter()
+            .find(|(q, _, _, _)| *q == p)
+            .and_then(|(_, ws, cached, obs)| {
+                let stale = *cached || (*obs > 0 && now - *obs > 15 * 60_000);
+                limit_gauge(p, ws, s, true, stale, now)
+            });
         let mut segs = match (s.pill_readout.as_str(), limit) {
             ("limit", Some(gauge)) => vec![gauge],
             ("tokens", _) => vec![Seg::Logo(p), Seg::Text(tokens(written), color)],
@@ -121,8 +168,9 @@ fn pill_segments(s: &Settings, d: &PillData) -> Vec<Seg> {
         "spend" => vec![Seg::Logo(CLAUDE), Seg::Text(money(d.today_cost), text), Seg::Small("today".into(), dim)],
         "limits" => {
             let mut segs = vec![];
-            for (p, ws) in &d.limits {
-                let Some(gauge) = limit_gauge(*p, ws, s, false) else { continue };
+            for (p, ws, cached, obs) in &d.limits {
+                let stale = *cached || (*obs > 0 && now - *obs > 15 * 60_000);
+                let Some(gauge) = limit_gauge(*p, ws, s, false, stale, now) else { continue };
                 if !segs.is_empty() {
                     segs.push(Seg::Sep);
                 }
@@ -151,7 +199,6 @@ fn register_app_id() {
         let path = HSTRING::from(format!("Software\\Classes\\AppUserModelId\\{APP_ID}"));
         for (name, value) in [("DisplayName", "Agent Pill".to_string()), ("IconUri", icon.to_string_lossy().into_owned())] {
             let v: Vec<u16> = value.encode_utf16().chain([0]).collect();
-            // creates the key when it is missing
             let _ = RegSetKeyValueW(HKEY_CURRENT_USER, &path, &HSTRING::from(name), REG_SZ.0, Some(v.as_ptr() as *const _), (v.len() * 2) as u32);
         }
         let _ = windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(APP_ID));
@@ -183,7 +230,8 @@ struct Hist {
 impl Hist {
     fn load(dir: &str) -> Hist {
         let (own, others, devices) = history::load(dir);
-        Hist { dir: dir.into(), own, others, devices, loaded: Instant::now(), saved_at: None, saved_once: false, error: None, merged: Days::new() }
+        let merged = own.clone();
+        Hist { dir: dir.into(), own, others, devices, loaded: Instant::now(), saved_at: None, saved_once: false, error: None, merged }
     }
     fn save(&mut self) {
         match history::save(&self.dir, &self.merged) {
@@ -217,11 +265,78 @@ struct CachedStats {
     activity: stats::Activity,
 }
 
-fn scan_loop(state: State) {
+fn publish_initial_snapshot(state: &State, hist: &Hist, settings: &Settings, prices: &prices::Prices) {
+    let today = Local::now().date_naive();
+    let enabled = settings.providers;
+    let mut all = hist.merged.clone();
+    add_days(&mut all, &hist.others);
+    let week_ago = (today - chrono::Duration::days(6)).to_string();
+    let used_recently: [bool; N] = std::array::from_fn(|i| {
+        all.range(week_ago.clone()..)
+            .any(|(_, d)| d.iter().any(|((p, _, _), a)| stats::pid(p) == Some(i) && a.tokens() > 0))
+    });
+    let today_cost: f64 = stats::day_cost(all.get(&today.to_string()), &enabled).iter().sum();
+    let periods = [
+        stats::period(&all, Some(today), &enabled, stats::hourly_trend([[0.0; N]; 24], &enabled)),
+        stats::period(&all, Some(today - chrono::Duration::days(6)), &enabled, stats::daily_trend(&all, 7, &enabled)),
+        stats::period(&all, Some(today - chrono::Duration::days(29)), &enabled, stats::daily_trend(&all, 30, &enabled)),
+        stats::period(&all, None, &enabled, stats::monthly_trend(&all, &enabled)),
+    ];
+    let activity = stats::activity(&all, &enabled);
+
+    let (limits_arr, refreshing) = {
+        let s = state.lock().unwrap();
+        (s.limits.clone(), s.limits_refreshing)
+    };
+    let show: [bool; N] = std::array::from_fn(|i| enabled[i] && (!limits_arr[i].windows.is_empty() || used_recently[i]));
+    let pill_data = PillData {
+        ready: true,
+        live: vec![],
+        limits: settings
+            .provider_order
+            .iter()
+            .map(|&i| i as usize)
+            .filter(|&i| show[i] && !limits_arr[i].windows.is_empty())
+            .map(|i| (i as u8, limits_arr[i].windows.clone(), limits_arr[i].cached, limits_arr[i].observed))
+            .collect(),
+        today_cost,
+    };
+    let snap = Snapshot {
+        ready: true,
+        providers: std::array::from_fn(|i| Prov {
+            found: !limits_arr[i].windows.is_empty() || used_recently[i],
+            enabled: enabled[i],
+            show: show[i],
+            reports_limits: PROVIDERS[i].reports_limits(),
+            plan: capitalize(&limits_arr[i].plan),
+            error: limits_arr[i].error.clone(),
+            limits: limits_arr[i].windows.clone(),
+            observed: limits_arr[i].observed,
+            cached: limits_arr[i].cached,
+            refreshing: refreshing[i],
+        }),
+        live: vec![],
+        periods,
+        activity,
+        history: stats::HistInfo { saved_at: hist.saved_at.clone(), error: hist.error.clone(), devices: hist.devices.clone(), device: history::device() },
+        prices_updated: prices.updated.clone(),
+        prices_missing: prices.is_empty(),
+    };
+    let mut s = state.lock().unwrap();
+    s.pill = pill_data;
+    s.snapshot = Arc::new(snap);
+}
+
+fn scan_loop(state: State, wake: Wake) {
+    let boot_ms = now_ms();
     let mut settings = state.lock().unwrap().settings.clone();
-    let mut sc = Scanner::new(prices::Prices::load(settings.price_updates));
-    let mut prices_checked = Instant::now();
+    // Instant local load on startup (no network stall, no CLI spawning)
+    let local_prices = prices::Prices::load_local();
     let mut hist = Hist::load(&settings.history_dir);
+    publish_initial_snapshot(&state, &hist, &settings, &local_prices);
+
+    let mut sc = Scanner::new(local_prices);
+    let mut next_price_check = Instant::now() + Duration::from_secs(60);
     let mut last_save = Instant::now();
     let mut was_working: HashMap<String, bool> = HashMap::new();
     let mut limit_alerted: HashSet<String> = HashSet::new();
@@ -229,12 +344,14 @@ fn scan_loop(state: State) {
     let mut first = true;
     let mut hist_dirty = true;
     let mut cached: Option<CachedStats> = None;
+    let mut last_codex_obs: i64 = 0;
     let mut last_snap_sig: Option<(
         Vec<(u8, i64, u64)>,
-        (i64, Option<String>, i64, Option<String>, i64, usize),
+        Vec<(i64, bool, bool, Option<String>, usize)>,
         (Option<String>, Option<String>, usize),
         [bool; N],
     )> = None;
+
     loop {
         let mut settings_dirty = false;
         let changed = {
@@ -249,9 +366,9 @@ fn scan_loop(state: State) {
             settings = new;
             settings_dirty = true;
         }
-        // a new price list prices every log again
-        if prices_checked.elapsed() > Duration::from_secs(6 * 3600) {
-            prices_checked = Instant::now();
+        // Defer price downloads out of startup; refresh once every 6h (cached 24h on disk)
+        if Instant::now() >= next_price_check {
+            next_price_check = Instant::now() + Duration::from_secs(6 * 3600);
             let p = prices::Prices::load(settings.price_updates);
             if p.fingerprint != sc.prices().fingerprint && !p.is_empty() {
                 sc = Scanner::new(p);
@@ -259,34 +376,93 @@ fn scan_loop(state: State) {
                 hist_dirty = true;
             }
         }
-        let logs_changed = sc.poll();
+
+        // Run the initial historical log scan at background CPU/I/O priority so boot stays snappy.
+        if first {
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+            }
+        }
+        let outcome = sc.poll();
+        if first {
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+            }
+        }
+        let logs_changed = outcome.changed;
         awake::set_agents(sc.busy_until(), settings.awake_agents);
         let enabled = settings.providers;
         let now = now_ms();
 
-        // finished turns
-        let mut agy_finished = false;
-        if logs_changed || first {
-            for t in sc.all_turns() {
-                let before = was_working.insert(t.key.clone(), t.working).unwrap_or(false);
-                if !first && before && !t.working {
-                    if t.provider == ANTIGRAVITY {
-                        agy_finished = true;
-                    }
-                    if settings.finish_alert && enabled[t.provider as usize] && t.turn_end - t.turn_start >= settings.finish_min_s * 1000 {
-                        let secs = (t.turn_end - t.turn_start) / 1000;
-                        notify(format!("{} ✓ done", NAMES[t.provider as usize]), format!("{} · after {}:{:02}", t.project, secs / 60, secs % 60));
+        // Detect new harness activity after boot -> activate lazy limit fetching for that harness only.
+        let mut wake_needed = false;
+        {
+            let mut s = state.lock().unwrap();
+            for i in 0..N {
+                if PROVIDERS[i].limits == LimitSource::Cli && enabled[i] && outcome.latest_ts[i] > boot_ms {
+                    let newly_activated = !s.limits_activated[i];
+                    s.limits_activated[i] = true;
+                    s.limits_last_active[i] = s.limits_last_active[i].max(outcome.latest_ts[i]);
+                    if newly_activated {
+                        s.limits_want[i].get_or_insert(false);
+                        wake_needed = true;
                     }
                 }
             }
-            if agy_finished {
-                state.lock().unwrap().agy_limits_due = true;
+        }
+
+        // Persist Codex CLI rate limits whenever newer limits appear in its logs.
+        if sc.codex_limits.observed > last_codex_obs && !sc.codex_limits.windows.is_empty() {
+            last_codex_obs = sc.codex_limits.observed;
+            let mut s = state.lock().unwrap();
+            if sc.codex_limits.observed > s.limits[CODEX as usize].observed {
+                s.limits[CODEX as usize] = limits::PlanLimits {
+                    windows: sc.codex_limits.windows.clone(),
+                    plan: sc.codex_limits.plan.clone(),
+                    observed: sc.codex_limits.observed,
+                    error: None,
+                    cached: sc.codex_limits.observed < boot_ms,
+                };
+                limits::save_cache(&s.limits);
+            }
+        }
+
+        // Finished turns
+        if logs_changed || first {
+            let mut finished_cli = [false; N];
+            for t in sc.all_turns() {
+                let before = was_working.insert(t.key.clone(), t.working).unwrap_or(false);
+                if !first && before && !t.working {
+                    let pi = t.provider as usize;
+                    if PROVIDERS[pi].limits == LimitSource::Cli {
+                        finished_cli[pi] = true;
+                    }
+                    if settings.finish_alert && enabled[pi] && t.turn_end - t.turn_start >= settings.finish_min_s * 1000 {
+                        let secs = (t.turn_end - t.turn_start) / 1000;
+                        notify(format!("{} ✓ done", provider_name(t.provider)), format!("{} — after {}:{:02}", t.project, secs / 60, secs % 60));
+                    }
+                }
+            }
+            if finished_cli.iter().any(|&b| b) {
+                let mut s = state.lock().unwrap();
+                for (i, &done) in finished_cli.iter().enumerate() {
+                    if done && enabled[i] {
+                        s.limits_activated[i] = true;
+                        s.limits_last_active[i] = s.limits_last_active[i].max(now);
+                        s.limits_want[i].get_or_insert(false);
+                        wake_needed = true;
+                    }
+                }
             }
             if was_working.len() > 2 * sc.turns.len() + 64 {
                 let keys: HashSet<&String> = sc.all_turns().map(|t| &t.key).collect();
                 was_working.retain(|k, _| keys.contains(k));
             }
         }
+        if wake_needed {
+            wake_limits(&wake);
+        }
+
         if logs_changed || first {
             hist.merged = history::merge(&hist.own, &sc.days());
             hist_dirty = true;
@@ -321,7 +497,8 @@ fn scan_loop(state: State) {
             add_days(&mut all, &hist.others);
             let week_ago = (today - chrono::Duration::days(6)).to_string();
             let used_recently = std::array::from_fn(|i| {
-                all.range(week_ago.clone()..).any(|(_, d)| d.iter().any(|((p, _, _), a)| stats::pid(p) == i && a.tokens() > 0))
+                all.range(week_ago.clone()..)
+                    .any(|(_, d)| d.iter().any(|((p, _, _), a)| stats::pid(p) == Some(i) && a.tokens() > 0))
             });
             let today_cost: f64 = stats::day_cost(all.get(&today.to_string()), &enabled).iter().sum();
             cached = Some(CachedStats {
@@ -344,21 +521,22 @@ fn scan_loop(state: State) {
         }
 
         // limits
-        let (claude, agy) = {
+        let (limits_arr, refreshing) = {
             let s = state.lock().unwrap();
-            (s.claude_limits.clone(), s.agy_limits.clone())
+            (s.limits.clone(), s.limits_refreshing)
         };
-        let codex = sc.codex_limits.clone();
-        let codex_windows: Vec<LimitWindow> = codex.windows.iter().filter(|w| w.resets_at.map_or(true, |r| r > now)).cloned().collect();
 
         // live turns
         let mut live: Vec<&Turn> =
             sc.all_turns().filter(|t| t.working && now - t.last_write < IDLE_TURN_MS && enabled[t.provider as usize]).collect();
         live.sort_by_key(|t| t.turn_start);
 
+        let limits_sig: Vec<(i64, bool, bool, Option<String>, usize)> = (0..N)
+            .map(|i| (limits_arr[i].observed, limits_arr[i].cached, refreshing[i], limits_arr[i].error.clone(), limits_arr[i].windows.len()))
+            .collect();
         let snap_sig = (
             live.iter().map(|t| (t.provider, t.turn_start, t.written)).collect::<Vec<_>>(),
-            (claude.observed, claude.error.clone(), agy.observed, agy.error.clone(), codex.observed, codex_windows.len()),
+            limits_sig,
             (hist.saved_at.clone(), hist.error.clone(), hist.devices.len()),
             sc.found,
         );
@@ -369,27 +547,28 @@ fn scan_loop(state: State) {
         }
         last_snap_sig = Some(snap_sig);
 
-        let limit_sets: [(Vec<LimitWindow>, String, Option<String>); N] = [
-            (claude.windows.clone(), capitalize(&claude.plan), claude.error.clone()),
-            (codex_windows, capitalize(&codex.plan), None),
-            (vec![], String::new(), None),
-            (agy.windows.clone(), capitalize(&agy.plan), agy.error.clone()),
-        ];
+        // Only fire limit alert toasts on freshly observed (non-cached, non-expired) data.
         if settings.limit_alert {
-            for (i, (windows, _, _)) in limit_sets.iter().enumerate() {
-                for w in windows.iter().filter(|_| enabled[i]) {
+            for i in 0..N {
+                if !enabled[i] || limits_arr[i].cached {
+                    continue;
+                }
+                for w in &limits_arr[i].windows {
+                    if is_expired(w, now) {
+                        continue;
+                    }
                     let key = format!("{i}|{}|{}|{}", w.group.unwrap_or(""), w.label, w.resets_at.unwrap_or(0) / 3_600_000);
                     if w.used >= settings.limit_at && limit_alerted.insert(key) {
-                        notify(format!("{} ⚠ Limit", NAMES[i]), format!("{} at {:.0}%", card_tag(w), w.used));
+                        notify(format!("{} ⚠ Limit", provider_name(i as u8)), format!("{} at {:.0}%", card_tag(w), w.used));
                     }
                 }
             }
         }
 
         // smart choice: a provider shows when it has limits, worked in the last 7 days, or works now
-        let show: Vec<bool> = (0..N)
-            .map(|i| enabled[i] && (!limit_sets[i].0.is_empty() || st.used_recently[i] || live.iter().any(|t| t.provider as usize == i)))
-            .collect();
+        let show: [bool; N] = std::array::from_fn(|i| {
+            enabled[i] && (!limits_arr[i].windows.is_empty() || st.used_recently[i] || live.iter().any(|t| t.provider as usize == i))
+        });
 
         let pill_data = PillData {
             ready: true,
@@ -398,41 +577,40 @@ fn scan_loop(state: State) {
                 .provider_order
                 .iter()
                 .map(|&i| i as usize)
-                .filter(|&i| show[i] && !limit_sets[i].0.is_empty())
-                .map(|i| (i as u8, limit_sets[i].0.clone()))
+                .filter(|&i| show[i] && !limits_arr[i].windows.is_empty())
+                .map(|i| (i as u8, limits_arr[i].windows.clone(), limits_arr[i].cached, limits_arr[i].observed))
                 .collect(),
             today_cost: st.today_cost,
         };
 
         let snap = Snapshot {
             ready: true,
-            providers: std::array::from_fn(|i| {
-                let (windows, plan, error) = &limit_sets[i];
-                Prov {
-                    found: sc.found[i],
-                    enabled: enabled[i],
-                    show: show[i],
-                    reports_limits: i != OPENCODE as usize,
-                    plan: plan.clone(),
-                    error: error.clone(),
-                    limits: windows.clone(),
-                }
+            providers: std::array::from_fn(|i| Prov {
+                found: sc.found[i],
+                enabled: enabled[i],
+                show: show[i],
+                reports_limits: PROVIDERS[i].reports_limits(),
+                plan: capitalize(&limits_arr[i].plan),
+                error: limits_arr[i].error.clone(),
+                limits: limits_arr[i].windows.clone(),
+                observed: limits_arr[i].observed,
+                cached: limits_arr[i].cached,
+                refreshing: refreshing[i],
             }),
-            live: live.iter().map(|t| Live {
-                provider: t.provider,
-                project: t.project.clone(),
-                model: usage::pretty_model(&t.model),
-                started: t.turn_start,
-                written: t.written,
-                cost: t.cost,
-            }).collect(),
+            live: live
+                .iter()
+                .map(|t| Live {
+                    provider: t.provider,
+                    project: t.project.clone(),
+                    model: usage::pretty_model(&t.model),
+                    started: t.turn_start,
+                    written: t.written,
+                    cost: t.cost,
+                })
+                .collect(),
             periods: st.periods.clone(),
             activity: st.activity.clone(),
             history: stats::HistInfo { saved_at: hist.saved_at.clone(), error: hist.error.clone(), devices: hist.devices.clone(), device: history::device() },
-            claude_observed: claude.observed,
-            claude_error: claude.error.clone(),
-            agy_observed: agy.observed,
-            agy_error: agy.error.clone(),
             prices_updated: sc.prices().updated.clone(),
             prices_missing: sc.prices().is_empty(),
         };
@@ -445,52 +623,76 @@ fn scan_loop(state: State) {
     }
 }
 
-fn poll_limits_loop(
-    state: State,
-    provider: u8,
-    open_every: Duration,
-    idle_every: Duration,
-    take_due: fn(&mut Shared) -> bool,
-    target: fn(&mut Shared) -> &mut limits::PlanLimits,
-    fetch: fn() -> Result<limits::PlanLimits, String>,
-) {
-    // keep the CLIs out of the login rush; opening the panel fetches at once
-    const START_DELAY: Duration = Duration::from_secs(120);
-    let started = Instant::now();
-    let mut last: Option<Instant> = None;
-    let mut failures = 0u32;
+/// Single lazy limits coordinator: never spawns any CLI on startup or while idle.
+/// Only runs a provider's CLI after that provider becomes active in this session
+/// (or on explicit manual refresh), with at most one in-flight fetch per provider.
+fn limits_worker_loop(state: State, wake: Wake) {
+    let mut last_fetch: [Option<Instant>; N] = [None; N];
+    const ACTIVE_WINDOW_MS: i64 = 30 * 60_000;
+    const TURN_COOLDOWN: Duration = Duration::from_secs(90);
+    const ACTIVE_POLL: Duration = Duration::from_secs(600);
+
     loop {
-        let (open, due, enabled) = {
+        let now = now_ms();
+        let mut to_spawn: Vec<u8> = Vec::new();
+        {
             let mut s = state.lock().unwrap();
-            let d = take_due(&mut s);
-            (s.panel_open, d, s.settings.providers[provider as usize])
-        };
-        if last.is_none() && !open && !due && started.elapsed() < START_DELAY {
-            std::thread::sleep(Duration::from_secs(3));
-            continue;
-        }
-        let every = if failures > 0 {
-            Duration::from_secs(300 * (1u64 << failures.min(3)))
-        } else if open {
-            open_every
-        } else {
-            idle_every
-        };
-        let stale = last.map_or(true, |t| t.elapsed() >= every);
-        if enabled && (stale || (due && last.map_or(true, |t| t.elapsed() > Duration::from_secs(60)))) {
-            last = Some(Instant::now());
-            match fetch() {
-                Ok(l) => {
-                    failures = 0;
-                    *target(&mut state.lock().unwrap()) = l;
+            for i in 0..N {
+                if PROVIDERS[i].limits != LimitSource::Cli || !s.settings.providers[i] || s.limits_refreshing[i] {
+                    continue;
                 }
-                Err(e) => {
-                    failures += 1;
-                    target(&mut state.lock().unwrap()).error = Some(e);
+                let want = s.limits_want[i];
+                let forced = want == Some(true);
+                let triggered = want.is_some();
+                let active_recently = s.limits_activated[i] && (now - s.limits_last_active[i] < ACTIVE_WINDOW_MS);
+                let fails = s.limits_failures[i];
+                let backoff = if fails > 0 {
+                    Duration::from_secs(300 * (1u64 << fails.min(3)))
+                } else {
+                    ACTIVE_POLL
+                };
+                let min_gap = if fails > 0 { backoff } else { TURN_COOLDOWN };
+                let periodic_due = active_recently && last_fetch[i].map_or(true, |t| t.elapsed() >= backoff);
+                let trigger_due = triggered && last_fetch[i].map_or(true, |t| t.elapsed() >= min_gap);
+
+                if forced || trigger_due || periodic_due {
+                    s.limits_want[i] = None;
+                    s.limits_refreshing[i] = true;
+                    last_fetch[i] = Some(Instant::now());
+                    to_spawn.push(i as u8);
                 }
             }
         }
-        std::thread::sleep(Duration::from_secs(3));
+
+        for p in to_spawn {
+            let st = state.clone();
+            let wk = wake.clone();
+            std::thread::spawn(move || {
+                let res = limits::fetch_provider(p);
+                {
+                    let mut s = st.lock().unwrap();
+                    s.limits_refreshing[p as usize] = false;
+                    if let Some(res) = res {
+                        match res {
+                            Ok(l) => {
+                                s.limits_failures[p as usize] = 0;
+                                s.limits[p as usize] = l;
+                                limits::save_cache(&s.limits);
+                            }
+                            Err(e) => {
+                                s.limits_failures[p as usize] = s.limits_failures[p as usize].saturating_add(1).min(4);
+                                s.limits[p as usize].error = Some(e);
+                            }
+                        }
+                    }
+                }
+                wake_limits(&wk);
+            });
+        }
+
+        let (m, cv) = &*wake;
+        let g = m.lock().unwrap();
+        let _ = cv.wait_timeout(g, Duration::from_secs(15));
     }
 }
 
@@ -498,10 +700,12 @@ fn poll_limits_loop(
 
 struct App {
     state: State,
+    wake: Wake,
     panel: Option<(Win, panel::PanelView)>,
     settings: Option<(Win, settings_view::SettingsView)>,
+    panel_warm: Option<WarmUi>,
+    settings_warm: Option<WarmUi>,
     panel_closed_at: Option<Instant>,
-    panel_shown: bool,
 }
 
 thread_local! {
@@ -554,55 +758,68 @@ fn panel_room(state: &State, ppp: f32) -> f32 {
 }
 
 impl App {
-    fn toggle_panel(&mut self) {
-        if self.panel.is_some() {
-            self.close_panel();
-            return;
-        }
-        if self.panel_closed_at.is_some_and(|t| t.elapsed() < Duration::from_millis(300)) {
-            return; // the click on the pill just closed the panel
-        }
-        let Some(mut win) = Win::new(true, "Agent Pill", panel::WIDTH, 100.0, None) else { return };
-        win.w = (panel::WIDTH * win.ppp).round() as u32;
-        win.h = (panel_room(&self.state, win.ppp) * win.ppp) as u32;
+    fn trigger_manual_refresh(&self, target: Option<u8>) {
         {
             let mut s = self.state.lock().unwrap();
-            s.panel_open = true;
-            s.claude_limits_due = true;
-            s.agy_limits_due = true;
+            for i in 0..N {
+                if PROVIDERS[i].limits == LimitSource::Cli
+                    && s.settings.providers[i]
+                    && !s.limits_refreshing[i]
+                    && target.map_or(true, |t| t as usize == i)
+                {
+                    s.limits_want[i] = Some(true);
+                }
+            }
         }
-        self.panel_shown = false;
+        wake_limits(&self.wake);
+    }
+
+    fn toggle_panel(&mut self) -> Option<HWND> {
+        if self.panel.is_some() {
+            self.close_panel();
+            return None;
+        }
+        if self.panel_closed_at.is_some_and(|t| t.elapsed() < Duration::from_millis(300)) {
+            return None;
+        }
+        let warm = self.panel_warm.take();
+        let Some(mut win) = Win::new(true, "Agent Pill", panel::WIDTH, 100.0, None, warm) else { return None };
+        win.w = (panel::WIDTH * win.ppp).round() as u32;
+        win.h = (panel_room(&self.state, win.ppp) * win.ppp) as u32;
+        self.state.lock().unwrap().panel_open = true;
+        let hwnd = win.hwnd;
         self.panel = Some((win, panel::PanelView::default()));
         self.frame_panel();
+        if let Some((w, _)) = &self.panel {
+            schedule(w);
+        }
+        Some(hwnd)
     }
 
     fn close_panel(&mut self) {
         if let Some((w, _)) = self.panel.take() {
-            w.destroy();
+            self.panel_warm = Some(w.destroy_into_warm());
             self.panel_closed_at = Some(Instant::now());
         }
         self.state.lock().unwrap().panel_open = false;
     }
 
-    fn open_settings(&mut self) {
+    fn open_settings(&mut self) -> Option<(HWND, bool)> {
         self.close_panel();
         if let Some((w, _)) = &self.settings {
-            unsafe {
-                let _ = ShowWindow(w.hwnd, SW_RESTORE);
-                let _ = SetForegroundWindow(w.hwnd);
-            }
-            return;
+            return Some((w.hwnd, true));
         }
-        let Some(win) = Win::new(false, "Agent Pill – Settings", 760.0, 860.0, None) else { return };
+        let warm = self.settings_warm.take();
+        let Some(win) = Win::new(false, "Agent Pill – Settings", 760.0, 860.0, None, warm) else { return None };
         settings_view::style(&win.ctx);
         let s = self.state.lock().unwrap().settings.clone();
         let hwnd = win.hwnd;
         self.settings = Some((win, settings_view::SettingsView::new(s)));
         self.frame_settings();
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(hwnd);
+        if let Some((w, _)) = &self.settings {
+            schedule(w);
         }
+        Some((hwnd, false))
     }
 
     fn frame_panel(&mut self) -> Vec<Do> {
@@ -618,15 +835,11 @@ impl App {
         let (pw, ppp) = (win.w, win.ppp);
         let mut actions = vec![];
         view.awake = awake::state();
-        win.frame(|ui| view.ui(ui, &snap, &settings, room, &mut actions), |h| panel_place(&state, pw, h, ppp));
+        win.frame(
+            |ui| view.ui(ui, &snap, &settings, room, &mut actions),
+            |h| panel_place(&state, pw, h, ppp),
+        );
         out.extend(actions.into_iter().map(Do::Panel));
-        if !self.panel_shown {
-            self.panel_shown = true;
-            unsafe {
-                let _ = ShowWindow(win.hwnd, SW_SHOW);
-                let _ = SetForegroundWindow(win.hwnd);
-            }
-        }
         out
     }
 
@@ -634,14 +847,17 @@ impl App {
         let snap = self.state.lock().unwrap().snapshot.clone();
         let Some((win, view)) = self.settings.as_mut() else { return vec![] };
         let mut actions = vec![];
-        win.frame(|ui| {
-            view.ui(ui, &snap, &mut actions);
-            0.0
-        }, |_| (0, 0));
+        win.frame(
+            |ui| {
+                view.ui(ui, &snap, &mut actions);
+                0.0
+            },
+            |_| (0, 0),
+        );
         actions.into_iter().map(Do::Settings).collect()
     }
 
-    fn perform(&mut self, d: Do) {
+    fn perform(&mut self, d: Do) -> Option<(HWND, bool)> {
         match d {
             Do::Panel(panel::Action::Period(p)) => {
                 let mut s = self.state.lock().unwrap().settings.clone();
@@ -669,22 +885,26 @@ impl App {
                 self.close_panel();
                 awake::go_to_bed();
             }
-            Do::Panel(panel::Action::Settings) => self.open_settings(),
+            Do::Panel(panel::Action::RefreshLimits(p)) | Do::Settings(settings_view::Action::RefreshLimits(p)) => {
+                self.trigger_manual_refresh(p);
+            }
+            Do::Panel(panel::Action::Settings) => return self.open_settings(),
             Do::Panel(panel::Action::SaveHistory) | Do::Settings(settings_view::Action::SaveHistory) => self.state.lock().unwrap().save_now = true,
             Do::Panel(panel::Action::Quit) => quit(&self.state),
             Do::Panel(panel::Action::Close) | Do::ClosePanel => self.close_panel(),
             Do::Settings(settings_view::Action::Save(s)) => save_settings(&self.state, s),
-            Do::Settings(settings_view::Action::TestNote) => notify("Claude ✓ done".into(), "Test notification from Agent Pill".into()),
+            Do::Settings(settings_view::Action::TestNote) => notify("Claude Code ✓ done".into(), "Test notification from Agent Pill".into()),
             Do::Settings(settings_view::Action::OpenFolder(p)) => {
                 let _ = std::fs::create_dir_all(&p);
                 let _ = std::process::Command::new("explorer").arg(p).spawn();
             }
-            Do::CloseSettings => {
+            Do::Settings(settings_view::Action::Close) | Do::CloseSettings => {
                 if let Some((w, _)) = self.settings.take() {
-                    w.destroy();
+                    self.settings_warm = Some(w.destroy_into_warm());
                 }
             }
         }
+        None
     }
 
     fn win_mut(&mut self, hwnd: HWND) -> Option<&mut Win> {
@@ -694,7 +914,6 @@ impl App {
         self.settings.as_mut().filter(|(w, _)| w.hwnd == hwnd).map(|(w, _)| w)
     }
 
-    /// Runs due frames and sets the timer for the next one.
     fn pump(&mut self, hwnd: HWND) -> Vec<Do> {
         let is_panel = self.panel.as_ref().is_some_and(|(w, _)| w.hwnd == hwnd);
         let Some(w) = self.win_mut(hwnd) else { return vec![] };
@@ -724,9 +943,18 @@ fn schedule(w: &Win) {
     }
 }
 
+fn show_window_focus(hwnd: HWND, restore: bool) {
+    unsafe {
+        let _ = ShowWindow(hwnd, if restore { SW_RESTORE } else { SW_SHOW });
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
 fn run(actions: Vec<Do>) {
     for a in actions {
-        with_app(|app| app.perform(a));
+        if let Some((hwnd, restore)) = with_app(|app| app.perform(a)).flatten() {
+            show_window_focus(hwnd, restore);
+        }
     }
 }
 
@@ -750,19 +978,20 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 unsafe {
                     let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
                 }
+                w.client_size();
                 w.want_frame();
                 schedule(w);
                 Some((LRESULT(0), vec![]))
             }
             _ => {
-                if w.input(msg, wp, lp) {
-                    if w.due.is_some_and(|d| d <= Instant::now()) {
-                        // draw right away for input, without waiting for the timer
+                let (used, immediate) = w.input(msg, wp, lp);
+                if used {
+                    if immediate && w.due.is_some_and(|d| d <= Instant::now()) {
                         let acts = app.pump(hwnd);
-                        if msg == WM_SETCURSOR {
-                            return Some((LRESULT(1), acts));
-                        }
-                        return Some((LRESULT(0), acts));
+                        return Some((LRESULT(if msg == WM_SETCURSOR { 1 } else { 0 }), acts));
+                    }
+                    if let Some(w) = app.win_mut(hwnd) {
+                        schedule(w);
                     }
                     Some((LRESULT(if msg == WM_SETCURSOR { 1 } else { 0 }), vec![]))
                 } else {
@@ -813,7 +1042,6 @@ impl pill::Host for PillHost {
             "top-right" => (screen.right - w as i32 - margin, screen.top + margin, true),
             _ => {
                 let right = tray.map(|r| r.left).unwrap_or(tb.right - (260.0 * scale) as i32);
-                // auto-hidden taskbar: float just above the screen edge
                 let y = (tb.top + (tb_h - h as i32) / 2).min(screen.bottom - h as i32 - (6.0 * scale) as i32);
                 (right - w as i32 - (8.0 * scale) as i32, y, false)
             }
@@ -831,16 +1059,19 @@ impl pill::Host for PillHost {
     }
 
     fn click(&self) {
-        with_app(|app| app.toggle_panel());
+        if let Some(hwnd) = with_app(|app| app.toggle_panel()).flatten() {
+            show_window_focus(hwnd, false);
+        }
     }
 
     fn right_click(&self) {
-        with_app(|app| app.open_settings());
+        if let Some((hwnd, restore)) = with_app(|app| app.open_settings()).flatten() {
+            show_window_focus(hwnd, restore);
+        }
     }
 }
 
 fn quit(state: &State) {
-    // save the history first, wait at most 3 s
     state.lock().unwrap().save_now = true;
     let start = Instant::now();
     while !state.lock().unwrap().saved && start.elapsed() < Duration::from_secs(3) {
@@ -854,7 +1085,6 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     #[cfg(feature = "screenshots")]
     if args.get(1).is_some_and(|a| a == "--screenshots") {
-        // README images from demo data; no window, no logs
         if let Err(e) = screenshots::run(args.get(2).map_or("docs", |d| d.as_str())) {
             eprintln!("screenshots: {e}");
             std::process::exit(1);
@@ -876,41 +1106,36 @@ fn main() {
         let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     register_app_id();
-    // keep the autostart entry pointing to this exe if it was moved
     if autostart::enabled() {
         let _ = autostart::set(true);
     }
-    let state: State = Arc::new(Mutex::new(Shared { settings: Settings::load(), ..Default::default() }));
+    let state: State = Arc::new(Mutex::new(Shared {
+        settings: Settings::load(),
+        limits: limits::load_cache(),
+        ..Default::default()
+    }));
+    let wake: Wake = Arc::new((Mutex::new(0), Condvar::new()));
+
     let s1 = state.clone();
-    std::thread::spawn(move || scan_loop(s1));
+    let w1 = wake.clone();
+    std::thread::spawn(move || scan_loop(s1, w1));
     let s2 = state.clone();
-    std::thread::spawn(move || {
-        poll_limits_loop(
-            s2,
-            CLAUDE,
-            Duration::from_secs(60),
-            Duration::from_secs(300),
-            |s| std::mem::take(&mut s.claude_limits_due),
-            |s| &mut s.claude_limits,
-            limits::fetch_claude,
-        )
-    });
-    let s3 = state.clone();
-    std::thread::spawn(move || {
-        poll_limits_loop(
-            s3,
-            ANTIGRAVITY,
-            Duration::from_secs(120),
-            Duration::from_secs(600),
-            |s| std::mem::take(&mut s.agy_limits_due),
-            |s| &mut s.agy_limits,
-            limits::fetch_agy,
-        )
-    });
+    let w2 = wake.clone();
+    std::thread::spawn(move || limits_worker_loop(s2, w2));
 
     awake::start();
     host::register(Some(window_proc));
-    APP.with(|a| *a.borrow_mut() = Some(App { state: state.clone(), panel: None, settings: None, panel_closed_at: None, panel_shown: false }));
+    APP.with(|a| {
+        *a.borrow_mut() = Some(App {
+            state: state.clone(),
+            wake,
+            panel: None,
+            settings: None,
+            panel_warm: None,
+            settings_warm: None,
+            panel_closed_at: None,
+        })
+    });
     if pill::create(Box::new(PillHost { state })).is_none() {
         return;
     }

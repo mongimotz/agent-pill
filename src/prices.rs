@@ -76,22 +76,45 @@ pub fn trim(v: &Value, updated: &str) -> Value {
     json!({ "source": URL, "updated": updated, "models": models })
 }
 
+fn atomic_write(path: &std::path::Path, content: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, content)?;
+    std::fs::rename(&tmp, path)
+}
+
 impl Prices {
+    /// Instant local load (cached copy, else shipped copy). Never hits the network.
+    pub fn load_local() -> Prices {
+        let path = dir().join("prices.json");
+        let _ = std::fs::remove_file(dir().join("agent-prices.json"));
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let p = Prices::parse(&text);
+        if p.is_empty() {
+            return Prices::parse(include_str!("../resources/prices.json"));
+        }
+        p
+    }
+
     /// Cached copy, refreshed from OpenRouter when older than a day.
     pub fn load(download: bool) -> Prices {
         let path = dir().join("prices.json");
-        let _ = std::fs::remove_file(dir().join("agent-prices.json")); // list of earlier versions
         let fresh = std::fs::metadata(&path)
             .and_then(|m| m.modified())
             .map(|t| SystemTime::now().duration_since(t).unwrap_or_default() < Duration::from_secs(86_400))
             .unwrap_or(false);
         if download && !fresh {
             match ureq::get(URL).timeout(Duration::from_secs(20)).call() {
-                Ok(resp) => match resp.into_string().map_err(|e| e.to_string()).and_then(|t| serde_json::from_str::<Value>(&t).map_err(|e| e.to_string())) {
+                Ok(resp) => match resp
+                    .into_string()
+                    .map_err(|e| e.to_string())
+                    .and_then(|t| serde_json::from_str::<Value>(&t).map_err(|e| e.to_string()))
+                {
                     Ok(v) if v["data"].as_array().is_some_and(|a| !a.is_empty()) => {
                         let today = chrono::Local::now().date_naive().to_string();
-                        let _ = std::fs::create_dir_all(dir());
-                        let _ = std::fs::write(&path, trim(&v, &today).to_string());
+                        let _ = atomic_write(&path, &trim(&v, &today).to_string());
                     }
                     Ok(_) => eprintln!("price list: no models in the answer"),
                     Err(e) => eprintln!("price list: {e}"),
@@ -99,13 +122,7 @@ impl Prices {
                 Err(e) => eprintln!("price list download failed: {e}"),
             }
         }
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
-        let p = Prices::parse(&text);
-        if p.is_empty() {
-            // copy shipped with the app, from the day it was built
-            return Prices::parse(include_str!("../resources/prices.json"));
-        }
-        p
+        Prices::load_local()
     }
 
     fn parse(text: &str) -> Prices {

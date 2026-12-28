@@ -1,15 +1,50 @@
 //! User settings, kept as JSON in %APPDATA%\agent-pill\settings.json.
 
-use crate::usage::{ANTIGRAVITY, CLAUDE, CODEX, N, OPENCODE, PROVIDER_IDS};
+use crate::layout::{self, Widget};
+use crate::providers::{self, DEFAULT_ORDER, LEGACY_ORDER, N, PROVIDERS};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-pub const DEFAULT_PROVIDER_ORDER: [u8; N] = [CLAUDE, ANTIGRAVITY, CODEX, OPENCODE];
+pub const DEFAULT_PROVIDER_ORDER: [u8; N] = DEFAULT_ORDER;
 
-/// Reads the provider switches; files from older versions have fewer, the new ones start on.
-fn providers<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[bool; N], D::Error> {
-    let v: Vec<bool> = Vec::deserialize(d)?;
-    Ok(std::array::from_fn(|i| v.get(i).copied().unwrap_or(true)))
+/// Accepts both legacy `[bool; 4]` arrays (`[claude, codex, opencode, antigravity]`)
+/// and keyed `{ "claude": true, ... }` maps. Unspecified providers default to enabled.
+fn deserialize_providers<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[bool; N], D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Raw {
+        Array(Vec<bool>),
+        Map(BTreeMap<String, bool>),
+    }
+    let mut out = [true; N];
+    match Raw::deserialize(d)? {
+        Raw::Array(v) => {
+            for (pos, &on) in v.iter().enumerate() {
+                if let Some(&idx) = LEGACY_ORDER.get(pos) {
+                    out[idx as usize] = on;
+                } else if pos < N {
+                    out[pos] = on;
+                }
+            }
+        }
+        Raw::Map(map) => {
+            for (k, on) in map {
+                if let Some(i) = providers::by_id(&k) {
+                    out[i] = on;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn serialize_providers<S: serde::Serializer>(arr: &[bool; N], s: S) -> Result<S::Ok, S::Error> {
+    let mut map = BTreeMap::new();
+    for (i, &on) in arr.iter().enumerate() {
+        map.insert(providers::id(i as u8), on);
+    }
+    map.serialize(s)
 }
 
 fn default_provider_order() -> [u8; N] {
@@ -20,7 +55,7 @@ fn deserialize_provider_order<'de, D: serde::Deserializer<'de>>(d: D) -> Result<
     let raw: Vec<String> = Vec::deserialize(d)?;
     let mut out = Vec::with_capacity(N);
     for id in raw {
-        if let Some(i) = PROVIDER_IDS.iter().position(|&p| p == id) {
+        if let Some(i) = providers::by_id(&id) {
             let p = i as u8;
             if !out.contains(&p) {
                 out.push(p);
@@ -36,12 +71,13 @@ fn deserialize_provider_order<'de, D: serde::Deserializer<'de>>(d: D) -> Result<
 }
 
 fn serialize_provider_order<S: serde::Serializer>(order: &[u8; N], s: S) -> Result<S::Ok, S::Error> {
-    let ids: Vec<&str> = order.iter().map(|&i| PROVIDER_IDS[i as usize]).collect();
+    let ids: Vec<&str> = order.iter().map(|&i| providers::id(i)).collect();
     ids.serialize(s)
 }
 
+/// Legacy card entry kept solely for one-way migration into `widgets`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Card {
+pub struct LegacyCard {
     pub id: String,
     pub on: bool,
 }
@@ -49,24 +85,32 @@ pub struct Card {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    #[serde(deserialize_with = "providers")]
-    pub providers: [bool; N], // claude, codex, opencode, antigravity
+    #[serde(
+        deserialize_with = "deserialize_providers",
+        serialize_with = "serialize_providers"
+    )]
+    pub providers: [bool; N],
     #[serde(
         default = "default_provider_order",
         deserialize_with = "deserialize_provider_order",
         serialize_with = "serialize_provider_order"
     )]
     pub provider_order: [u8; N],
-    pub cards: Vec<Card>,
+    /// Widget grid layout (independent per-provider limit widgets + resizable tiles).
+    #[serde(default)]
+    pub widgets: Vec<Widget>,
+    /// Legacy flat card order (migrated into `widgets` on load, not written back).
+    #[serde(default, skip_serializing)]
+    pub cards: Vec<LegacyCard>,
     pub limits_as: String,   // "used" | "left"
     pub limit_focus: String, // "session" | "week" (legacy "smart"/"most" treated as "session")
     pub period: String,      // "today" | "week" | "month" | "all"
-    pub pill_pos: String,       // "taskbar" | "top-left" | "top-center" | "top-right"
-    pub pill_when_hidden: bool, // taskbar mode: show while the taskbar is auto-hidden
+    pub pill_pos: String,    // "taskbar" | "top-left" | "top-center" | "top-right"
+    pub pill_when_hidden: bool,
     pub pill_live: bool,
     pub pill_readout: String, // "time" | "tokens" | "limit" | "cost"
     pub pill_idle: String,    // "limits" | "spend" | "logo"
-    pub awake_agents: bool, // keep the PC (not the screens) awake while agents work
+    pub awake_agents: bool,   // keep the PC (not the screens) awake while agents work
     pub finish_alert: bool,
     pub finish_min_s: i64,
     pub limit_alert: bool,
@@ -75,8 +119,6 @@ pub struct Settings {
     pub price_updates: bool,
     pub history_dir: String,
 }
-
-pub const CARDS: [&str; 8] = ["awake", "limits", "spending", "now", "trend", "models", "projects", "activity"];
 
 pub fn app_dir() -> PathBuf {
     PathBuf::from(std::env::var("APPDATA").unwrap_or_else(|_| ".".into())).join("agent-pill")
@@ -97,12 +139,94 @@ fn migrate() {
     }
 }
 
+pub fn default_widgets() -> Vec<Widget> {
+    let mut out = vec![
+        Widget::new("awake", 0, 0, 2, 1, true),
+        Widget::new("limit:claude", 0, 1, 1, 1, true),
+        Widget::new("limit:antigravity", 1, 1, 1, 1, true),
+        Widget::new("spending", 0, 2, 1, 1, true),
+        Widget::new("now", 1, 2, 1, 1, true),
+        Widget::new("trend", 0, 3, 2, 1, true),
+        Widget::new("models", 0, 4, 1, 1, true),
+        Widget::new("projects", 1, 4, 1, 1, true),
+        Widget::new("activity", 0, 5, 2, 1, true),
+    ];
+    let mut row = 6u16;
+    for p in PROVIDERS.iter().filter(|p| p.reports_limits()) {
+        let id = format!("limit:{}", p.id);
+        if !out.iter().any(|w| w.id == id) {
+            out.push(Widget::new(id, 0, row, 1, 1, true));
+            row += 1;
+        }
+    }
+    out
+}
+
+/// Converts legacy flat `cards` into 2-column grid `widgets`, preserving order and visibility.
+fn migrate_legacy_cards(cards: &[LegacyCard], provider_order: &[u8; N]) -> Vec<Widget> {
+    let mut out = Vec::new();
+    let mut col = 0u8;
+    let mut row = 0u16;
+    let mut push = |id: String, on: bool| {
+        let (w, h) = layout::default_size(&id);
+        if w == 2 && col > 0 {
+            col = 0;
+            row += 1;
+        }
+        out.push(Widget::new(id, col, row, w, h, on));
+        if w == 2 {
+            col = 0;
+            row += 1;
+        } else if col == 0 {
+            col = 1;
+        } else {
+            col = 0;
+            row += 1;
+        }
+    };
+    for c in cards {
+        if c.id == "limits" {
+            for &p in provider_order {
+                if PROVIDERS[p as usize].reports_limits() {
+                    push(format!("limit:{}", providers::id(p)), c.on);
+                }
+            }
+        } else if matches!(c.id.as_str(), "awake" | "spending" | "now" | "trend" | "models" | "projects" | "activity") {
+            push(c.id.clone(), c.on);
+        }
+    }
+    out
+}
+
+/// Ensures every known widget exists in `widgets` without dropping unknown ids or disturbing placement.
+fn complete_widgets(widgets: &mut Vec<Widget>, legacy_cards: &[LegacyCard], provider_order: &[u8; N]) {
+    if widgets.is_empty() {
+        if !legacy_cards.is_empty() {
+            *widgets = migrate_legacy_cards(legacy_cards, provider_order);
+        } else {
+            *widgets = default_widgets();
+        }
+    }
+    for w in widgets.iter_mut() {
+        w.clamp();
+    }
+    let mut next_row = widgets.iter().map(|w| w.row + w.h as u16).max().unwrap_or(0);
+    for def in default_widgets() {
+        if !widgets.iter().any(|w| w.id == def.id) {
+            widgets.push(Widget::new(def.id, 0, next_row, def.w, def.h, true));
+            next_row += def.h as u16;
+        }
+    }
+    layout::resolve(widgets, None, |w| w.on);
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Settings {
             providers: [true; N],
             provider_order: DEFAULT_PROVIDER_ORDER,
-            cards: CARDS.iter().map(|id| Card { id: id.to_string(), on: true }).collect(),
+            widgets: default_widgets(),
+            cards: Vec::new(),
             limits_as: "used".into(),
             limit_focus: "session".into(),
             period: "today".into(),
@@ -123,16 +247,6 @@ impl Default for Settings {
     }
 }
 
-/// Cards added in later versions join at their default position.
-fn complete_cards(cards: &mut Vec<Card>) {
-    cards.retain(|c| CARDS.contains(&c.id.as_str()));
-    for (i, id) in CARDS.iter().enumerate() {
-        if !cards.iter().any(|c| c.id == *id) {
-            cards.insert(i.min(cards.len()), Card { id: id.to_string(), on: true });
-        }
-    }
-}
-
 impl Settings {
     pub fn load() -> Settings {
         migrate();
@@ -140,11 +254,11 @@ impl Settings {
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_default();
-        complete_cards(&mut s.cards);
+        let legacy = std::mem::take(&mut s.cards);
+        complete_widgets(&mut s.widgets, &legacy, &s.provider_order);
         if s.history_dir.trim().is_empty() {
             s.history_dir = Settings::default().history_dir;
         }
-        // a history folder inside the former app folder moved with it
         let former = old_app_dir().to_string_lossy().into_owned();
         if let Some(rest) = s.history_dir.strip_prefix(&former) {
             s.history_dir = format!("{}{rest}", app_dir().to_string_lossy());
@@ -154,35 +268,60 @@ impl Settings {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        std::fs::create_dir_all(app_dir())?;
-        std::fs::write(app_dir().join("settings.json"), serde_json::to_string_pretty(self)?)
+        let dir = app_dir();
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("settings.json");
+        let tmp = dir.join("settings.json.tmp");
+        std::fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
+        std::fs::rename(&tmp, &path)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::{ANTIGRAVITY, CLAUDE, CODEX, OPENCODE};
 
     #[test]
-    fn new_cards_join_at_their_default_position() {
-        let card = |id: &str| Card { id: id.into(), on: id != "trend" };
-        let mut cards: Vec<Card> = ["now", "limits", "gone", "spending", "trend", "models", "projects", "activity"].map(card).into();
-        complete_cards(&mut cards);
-        let ids: Vec<&str> = cards.iter().map(|c| c.id.as_str()).collect();
-        assert_eq!(ids, ["awake", "now", "limits", "spending", "trend", "models", "projects", "activity"]);
-        assert!(!cards[4].on);
+    fn legacy_settings_migrate_providers_and_cards_to_independent_widgets() {
+        let json = r#"{
+            "providers": [true, false, true, true],
+            "provider_order": ["codex", "antigravity"],
+            "cards": [
+                {"id": "awake", "on": true},
+                {"id": "limits", "on": true},
+                {"id": "spending", "on": false},
+                {"id": "now", "on": true}
+            ]
+        }"#;
+        let mut s: Settings = serde_json::from_str(json).unwrap();
+        let legacy = std::mem::take(&mut s.cards);
+        complete_widgets(&mut s.widgets, &legacy, &s.provider_order);
+
+        assert!(s.providers[CLAUDE as usize]);
+        assert!(!s.providers[CODEX as usize]);
+        assert!(s.providers[OPENCODE as usize]);
+        assert!(s.providers[ANTIGRAVITY as usize]);
+        assert_eq!(s.provider_order[0], CODEX);
+        assert_eq!(s.provider_order[1], ANTIGRAVITY);
+
+        // Limits expanded into independent widgets
+        let claude_w = s.widgets.iter().find(|w| w.id == "limit:claude").unwrap();
+        let agy_w = s.widgets.iter().find(|w| w.id == "limit:antigravity").unwrap();
+        let spend_w = s.widgets.iter().find(|w| w.id == "spending").unwrap();
+        assert!(claude_w.on && agy_w.on);
+        assert!(!spend_w.on);
+        assert_eq!((claude_w.w, claude_w.h), (1, 1));
     }
 
     #[test]
-    fn provider_order_defaults_and_roundtrips() {
-        let legacy: Settings = serde_json::from_str("{}").unwrap();
-        assert_eq!(legacy.provider_order, [CLAUDE, ANTIGRAVITY, CODEX, OPENCODE]);
-
-        let custom: Settings = serde_json::from_str(r#"{"provider_order":["codex","antigravity"]}"#).unwrap();
-        assert_eq!(custom.provider_order, [CODEX, ANTIGRAVITY, CLAUDE, OPENCODE]);
-
-        let json = serde_json::to_string(&custom).unwrap();
+    fn settings_roundtrip_with_map_providers_and_widgets() {
+        let mut s = Settings::default();
+        s.providers[OPENCODE as usize] = false;
+        let json = serde_json::to_string(&s).unwrap();
         let back: Settings = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.provider_order, custom.provider_order);
+        assert!(!back.providers[OPENCODE as usize]);
+        assert!(back.providers[CLAUDE as usize]);
+        assert_eq!(back.widgets, s.widgets);
     }
 }
