@@ -16,8 +16,6 @@ pub const CARD_PAD_Y: f32 = 12.0;
 
 pub const R_PANEL: f32 = 26.0;         // outer panel & Settings island preview (14 + 12)
 pub const R_CARD: f32 = 14.0;          // panel cards, preview tiles, Settings groups
-pub const R_MENU: f32 = 10.0;          // popup menus
-pub const R_MENU_ITEM: f32 = 6.0;      // menu hover item (10 - 4)
 pub const R_CONTROL: f32 = 8.0;        // buttons, inputs, tracks, icon tiles
 pub const R_CONTROL_INNER: f32 = 6.0;  // segmented / awake thumb (8 - 2)
 pub const R_CELL: f32 = 2.5;           // activity heatmap cells
@@ -431,6 +429,32 @@ pub fn icon(p: &Painter, kind: &str, r: Rect, c: Color32) {
             // Two diagonal corner lines
             line(p, &b, &[(10.0, 20.0), (20.0, 10.0)], false, 2.0, c);
             line(p, &b, &[(15.0, 20.0), (20.0, 15.0)], false, 2.0, c);
+        }
+        "save" => {
+            // Arrow down into tray
+            line(p, &b, &[(12.0, 4.0), (12.0, 15.0)], false, 2.0, c);
+            line(p, &b, &[(7.5, 11.0), (12.0, 15.5), (16.5, 11.0)], false, 2.0, c);
+            line(p, &b, &[(4.5, 16.5), (4.5, 19.5), (19.5, 19.5), (19.5, 16.5)], false, 2.0, c);
+        }
+        "settings" => {
+            // Minimal 3-slider settings icon (super crisp at 14px)
+            line(p, &b, &[(4.0, 6.5), (20.0, 6.5)], false, 1.9, c);
+            line(p, &b, &[(4.0, 12.0), (20.0, 12.0)], false, 1.9, c);
+            line(p, &b, &[(4.0, 17.5), (20.0, 17.5)], false, 1.9, c);
+            p.circle_filled(b.p(9.0, 6.5), b.s(2.4), c);
+            p.circle_filled(b.p(15.5, 12.0), b.s(2.4), c);
+            p.circle_filled(b.p(10.5, 17.5), b.s(2.4), c);
+        }
+        "power" => {
+            // Open circle arc (270 deg) + top vertical stem
+            let arc: Vec<(f32, f32)> = (0..=16)
+                .map(|i| {
+                    let a = (-50.0 + 280.0 * i as f32 / 16.0).to_radians();
+                    (12.0 + 7.5 * a.cos(), 13.0 + 7.5 * a.sin())
+                })
+                .collect();
+            line(p, &b, &arc, false, 2.0, c);
+            line(p, &b, &[(12.0, 3.5), (12.0, 12.0)], false, 2.0, c);
         }
         _ => {}
     }

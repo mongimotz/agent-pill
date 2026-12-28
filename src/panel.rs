@@ -12,7 +12,8 @@ use egui::text::{LayoutJob, TextWrapping};
 use egui::{Align2, Color32, CursorIcon, FontId, Painter, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 
 pub const WIDTH: f32 = 540.0;
-const HEAD_H: f32 = 22.0;
+const BAR_H: f32 = 28.0;
+const HEAD_H: f32 = BAR_H + GRID_GAP;
 const MON_EN: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 pub enum Action {
@@ -46,7 +47,6 @@ const AWAKE: [(Awake, &str); 7] = [
 
 #[derive(Default)]
 pub struct PanelView {
-    menu: bool,
     hover_bar: Option<usize>,
     scroll: f32,
     scroll_target: f32,
@@ -58,7 +58,6 @@ struct Ctx<'a> {
     s: &'a Settings,
     now: i64,
     pi: usize,
-    menu_open: bool,
 }
 
 fn text(p: &Painter, pos: Pos2, align: Align2, t: impl ToString, font: FontId, c: Color32) -> Rect {
@@ -79,10 +78,8 @@ fn wrapped_height(p: &Painter, t: &str, font: FontId, w: f32) -> f32 {
     p.layout(t.to_string(), font, DIM, w.max(20.0)).size().y
 }
 
-fn hover_tip(ui: &Ui, id: impl std::hash::Hash + std::fmt::Debug, r: Rect, tip: impl Into<String>, enabled: bool) {
-    if enabled {
-        ui.interact(r, egui::Id::NULL.with("ai").with(id), Sense::hover()).on_hover_text(tip.into());
-    }
+fn hover_tip(ui: &Ui, id: impl std::hash::Hash + std::fmt::Debug, r: Rect, tip: impl Into<String>) {
+    ui.interact(r, egui::Id::NULL.with("ai").with(id), Sense::hover()).on_hover_text(tip.into());
 }
 
 /// Card header: icon or logo, title, and space on the right.
@@ -209,9 +206,10 @@ impl PanelView {
     }
 
     fn draw(&mut self, ui: &mut Ui, snap: &Snapshot, s: &Settings, max_h: f32, actions: &mut Vec<Action>) -> f32 {
-        let c = Ctx { snap, s, now: now_ms(), pi: crate::stats::period_index(&s.period), menu_open: self.menu };
+        let c = Ctx { snap, s, now: now_ms(), pi: crate::stats::period_index(&s.period) };
         let painter = ui.painter().clone();
         let inner_w = WIDTH - 2.0 * PANEL_PAD;
+        let col_w = (inner_w - GRID_GAP) / 2.0;
 
         let widgets = self.visible_widgets(&c);
         let (rects, grid_h) = layout::pack_rects(&widgets, inner_w, GRID_GAP, |w, rw| self.height(w, &c, &painter, rw));
@@ -245,15 +243,82 @@ impl PanelView {
             self.scroll += diff * 0.35;
         }
 
-        // Keep the compact top bar pinned while the widget grid scrolls cleanly below it.
+        // Pinned top utility bar aligned cleanly with the 2-column grid (exact R_CARD=14 concentric corners).
         let header_bottom = PANEL_PAD + HEAD_H;
-        let hy = PANEL_PAD + 6.0;
-        let dots = Rect::from_center_size(Pos2::new(WIDTH - PANEL_PAD - 16.0, hy), Vec2::new(28.0, 20.0));
         let (hover, clicked, pointer) = ui.ctx().input(|i| (i.pointer.hover_pos(), i.pointer.primary_clicked(), i.pointer.interact_pos()));
-        let dots_hover = hover.is_some_and(|h| dots.contains(h));
-        text(&painter, dots.center(), Align2::CENTER_CENTER, "⋯", reg(18.0), if dots_hover || self.menu { TEXT } else { DIM });
-        if dots_hover {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+
+        // Left half: Period segmented pill (Today | 7 days | 30 days | All time)
+        let period_bar = Rect::from_min_size(Pos2::new(PANEL_PAD, PANEL_PAD), Vec2::new(col_w, BAR_H));
+        painter.rect_filled(period_bar, R_CARD, CARD);
+        let seg_w = (period_bar.width() - 4.0) / PERIODS.len() as f32;
+        for (k, (key, label)) in PERIODS.iter().enumerate() {
+            let sr = Rect::from_min_size(
+                Pos2::new(period_bar.min.x + 2.0 + k as f32 * seg_w, period_bar.min.y + 2.0),
+                Vec2::new(seg_w, BAR_H - 4.0),
+            );
+            let active = s.period == *key;
+            let hov = hover.is_some_and(|h| sr.contains(h));
+            if active {
+                painter.rect_filled(sr, R_CARD - 2.0, Color32::from_rgb(0x2a, 0x2a, 0x2e));
+            } else if hov {
+                painter.rect_filled(sr, R_CARD - 2.0, Color32::from_rgb(0x1f, 0x1f, 0x23));
+            }
+            if hov {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            text(
+                &painter,
+                sr.center(),
+                Align2::CENTER_CENTER,
+                *label,
+                if active { sb(11.5) } else { reg(11.5) },
+                if active || hov { TEXT } else { DIM },
+            );
+            if clicked && !active && pointer.is_some_and(|q| sr.contains(q)) {
+                actions.push(Action::Period((*key).to_string()));
+            }
+        }
+
+        // Right half: 4 direct action buttons (Refresh limits, Save history, Settings, Quit)
+        let act_bar = Rect::from_min_size(Pos2::new(PANEL_PAD + col_w + GRID_GAP, PANEL_PAD), Vec2::new(col_w, BAR_H));
+        painter.rect_filled(act_bar, R_CARD, CARD);
+        let any_refreshing = snap.providers.iter().any(|pr| pr.refreshing);
+        let btn_specs = [
+            ("sync", if any_refreshing { "Checking limits…" } else { "Refresh limits" }),
+            ("save", "Save history now"),
+            ("settings", "Settings"),
+            ("power", "Quit Agent Pill"),
+        ];
+        let act_w = (act_bar.width() - 4.0) / btn_specs.len() as f32;
+        for (k, (ic, tip)) in btn_specs.iter().enumerate() {
+            let br = Rect::from_min_size(
+                Pos2::new(act_bar.min.x + 2.0 + k as f32 * act_w, act_bar.min.y + 2.0),
+                Vec2::new(act_w, BAR_H - 4.0),
+            );
+            let disabled = k == 0 && any_refreshing;
+            let hov = !disabled && hover.is_some_and(|h| br.contains(h));
+            if hov {
+                painter.rect_filled(br, R_CARD - 2.0, Color32::from_rgb(0x2a, 0x2a, 0x2e));
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            let ic_col = if disabled {
+                BLUE
+            } else if hov {
+                TEXT
+            } else {
+                DIM
+            };
+            icon(&painter, ic, Rect::from_center_size(br.center(), Vec2::splat(13.5)), ic_col);
+            hover_tip(ui, ("topact", k), br, *tip);
+            if clicked && pointer.is_some_and(|q| br.contains(q)) {
+                match k {
+                    0 if !any_refreshing => actions.push(Action::RefreshLimits(None)),
+                    1 => actions.push(Action::SaveHistory),
+                    2 => actions.push(Action::Settings),
+                    3 => actions.push(Action::Quit),
+                    _ => {}
+                }
+            }
         }
 
         // Clipped scrollable widget region (clip both painting and egui hit-testing below the pinned header)
@@ -293,7 +358,7 @@ impl PanelView {
             painter.rect_filled(thumb, 1.5, Color32::from_rgba_unmultiplied(0xff, 0xff, 0xff, 70));
         }
 
-        // Mask the 4 outer rounded corners and stroke the crisp border now (before foreground menu & tooltips).
+        // Mask the 4 outer rounded corners and stroke the crisp border now (before tooltips).
         painter.add(egui::Shape::Callback(egui::PaintCallback {
             rect: frame,
             callback: std::sync::Arc::new(crate::gfx::PanelMask {
@@ -304,76 +369,8 @@ impl PanelView {
             }),
         }));
 
-        // overflow menu
-        let mut menu_click_used = false;
-        if self.menu {
-            let items: Vec<(Option<&str>, String, bool)> = {
-                let mut v = vec![(None, "Period".to_string(), false)];
-                for (k, label) in PERIODS {
-                    v.push((Some(k), label.to_string(), s.period == k));
-                }
-                v.push((Some("-"), String::new(), false));
-                v.push((Some("refresh"), "Refresh limits".into(), false));
-                v.push((Some("settings"), "Settings…".into(), false));
-                v.push((Some("save"), "Save history now".into(), false));
-                v.push((Some("quit"), "Quit".into(), false));
-                v
-            };
-            let mw = 180.0;
-            let mh: f32 = items.iter().map(|(k, _, _)| match k { None => 24.0, Some("-") => 9.0, _ => 30.0 }).sum::<f32>() + 8.0;
-            let mr = Rect::from_min_size(Pos2::new(dots.max.x - mw, dots.max.y + 4.0), Vec2::new(mw, mh));
-            let lp = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::NULL.with("ai").with("menu")));
-            lp.rect_filled(mr, R_MENU, Color32::from_rgb(0x1d, 0x1d, 0x20));
-            lp.rect_stroke(mr, R_MENU, Stroke::new(1.0, Color32::from_rgb(0x2f, 0x2f, 0x33)), egui::StrokeKind::Inside);
-            let mut iy = mr.min.y + 4.0;
-            for (k, label, sel) in &items {
-                match k {
-                    None => {
-                        text(&lp, Pos2::new(mr.min.x + 14.0, iy + 14.0), Align2::LEFT_CENTER, label, reg(11.5), DIM);
-                        iy += 24.0;
-                    }
-                    Some("-") => {
-                        lp.line_segment([Pos2::new(mr.min.x + 6.0, iy + 4.5), Pos2::new(mr.max.x - 6.0, iy + 4.5)], Stroke::new(1.0, Color32::from_rgb(0x2f, 0x2f, 0x33)));
-                        iy += 9.0;
-                    }
-                    Some(key) => {
-                        let ir = Rect::from_min_size(Pos2::new(mr.min.x + 4.0, iy), Vec2::new(mw - 8.0, 30.0));
-                        if hover.is_some_and(|h| ir.contains(h)) {
-                            lp.rect_filled(ir, R_MENU_ITEM, Color32::from_rgb(0x2a, 0x2a, 0x2e));
-                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                        }
-                        text(&lp, Pos2::new(ir.min.x + 10.0, ir.center().y), Align2::LEFT_CENTER, label, reg(13.0), TEXT);
-                        if *sel {
-                            text(&lp, Pos2::new(ir.max.x - 10.0, ir.center().y), Align2::RIGHT_CENTER, "✓", reg(13.0), BLUE);
-                        }
-                        if clicked && pointer.is_some_and(|q| ir.contains(q)) {
-                            menu_click_used = true;
-                            self.menu = false;
-                            actions.push(match *key {
-                                "refresh" => Action::RefreshLimits(None),
-                                "settings" => Action::Settings,
-                                "save" => Action::SaveHistory,
-                                "quit" => Action::Quit,
-                                k => Action::Period(k.to_string()),
-                            });
-                        }
-                        iy += 30.0;
-                    }
-                }
-            }
-            if clicked && !menu_click_used && pointer.is_some_and(|q| !mr.contains(q) && !dots.contains(q)) {
-                self.menu = false;
-            }
-        }
-        if clicked && pointer.is_some_and(|q| dots.contains(q)) {
-            self.menu = !self.menu;
-        }
         if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
-            if self.menu {
-                self.menu = false;
-            } else {
-                actions.push(Action::Close);
-            }
+            actions.push(Action::Close);
         }
         total
     }
@@ -391,7 +388,6 @@ impl PanelView {
         pointer: Option<Pos2>,
         actions: &mut Vec<Action>,
     ) {
-        let tips = !c.menu_open;
         let period_label = PERIODS[c.pi].1;
         let per = &c.snap.periods[c.pi];
         let x0 = r.min.x + CARD_PAD_X;
@@ -408,14 +404,14 @@ impl PanelView {
             // Manual refresh button for CLI-fetched providers (visible on hover or while refreshing)
             if PROVIDERS[i as usize].limits == LimitSource::Cli && (card_hover || pr.refreshing) {
                 let rr = Rect::from_center_size(Pos2::new(rx - 9.0, cy), Vec2::splat(20.0));
-                let r_hover = tips && hover.is_some_and(|h| rr.contains(h));
+                let r_hover = hover.is_some_and(|h| rr.contains(h));
                 if r_hover {
                     p.rect_filled(rr, R_CONTROL_INNER, Color32::from_rgb(0x28, 0x28, 0x2c));
                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                 }
                 icon(p, "sync", Rect::from_center_size(rr.center(), Vec2::splat(11.0)), if pr.refreshing { BLUE } else if r_hover { TEXT } else { DIM });
-                hover_tip(ui, ("ref", i), rr, if pr.refreshing { "Checking limits…" } else { "Refresh limits now" }, tips);
-                if tips && !pr.refreshing && clicked && pointer.is_some_and(|q| rr.contains(q)) {
+                hover_tip(ui, ("ref", i), rr, if pr.refreshing { "Checking limits…" } else { "Refresh limits now" });
+                if !pr.refreshing && clicked && pointer.is_some_and(|q| rr.contains(q)) {
                     actions.push(Action::RefreshLimits(Some(i)));
                 }
                 rx -= 24.0;
@@ -496,7 +492,7 @@ impl PanelView {
                         p.rect_filled(Rect::from_min_size(Pos2::new(px - 1.0, bar.min.y - 2.0), Vec2::new(2.0, 11.0)), 1.0, Color32::from_rgb(0xe8, 0xe8, 0xe8));
                     }
                 }
-                hover_tip(ui, ("lim", i, k), row_r, limit_tip(lw, c.now, pr.cached, pr.observed), tips);
+                hover_tip(ui, ("lim", i, k), row_r, limit_tip(lw, c.now, pr.cached, pr.observed));
             }
             return;
         }
@@ -518,7 +514,7 @@ impl PanelView {
                         let pw = (bar_w - gaps) * (per.by[k] / sum) as f32;
                         let sr = Rect::from_min_size(Pos2::new(sx, sy), Vec2::new(pw, 5.0));
                         p.rect_filled(sr, 2.5, provider_color(k as u8));
-                        hover_tip(ui, ("stack", k), sr.expand(3.0), format!("{} {}", provider_name(k as u8), money(per.by[k])), tips);
+                        hover_tip(ui, ("stack", k), sr.expand(3.0), format!("{} {}", provider_name(k as u8), money(per.by[k])));
                         sx += pw + 3.0;
                     }
                 } else {
@@ -607,7 +603,7 @@ impl PanelView {
                     }
                 }
 
-                let hovered = if tips { hover.filter(|h| area.expand2(Vec2::new(0.0, 4.0)).contains(*h)) } else { None };
+                let hovered = hover.filter(|h| area.expand2(Vec2::new(0.0, 4.0)).contains(*h));
                 self.hover_bar = hovered.map(|h| (((h.x - area.min.x) / (bw + gap)) as usize).min(n - 1));
                 for (k, h) in tr.bars.iter().enumerate() {
                     let bx = area.min.x + k as f32 * (bw + gap);
@@ -695,7 +691,7 @@ impl PanelView {
                 if a.streak > 0 {
                     let sr = right_label(p, r, cy, "");
                     let st = text(p, Pos2::new(sr.max.x, cy), Align2::RIGHT_CENTER, format!("🔥 {}", a.streak), reg(12.0), WARN);
-                    hover_tip(ui, "streak", st, "Days in a row", tips);
+                    hover_tip(ui, "streak", st, "Days in a row");
                 }
                 let max = a.days.iter().cloned().fold(0.01, f64::max);
                 if w.w == 1 {
@@ -715,7 +711,7 @@ impl PanelView {
                         };
                         p.rect_filled(cr, R_CELL, col);
                         let d = first_sub + chrono::Duration::days(k as i64);
-                        hover_tip(ui, ("heat", start + k), cr, format!("{} — {}", d.format("%b %-d, %Y"), money(*cost)), tips);
+                        hover_tip(ui, ("heat", start + k), cr, format!("{} — {}", d.format("%b %-d, %Y"), money(*cost)));
                     }
                     let ix = x0 + 10.0 * 11.5 + 10.0;
                     let big = text(p, Pos2::new(ix, body), Align2::LEFT_TOP, money(a.total), bold(19.0), TEXT);
@@ -739,7 +735,7 @@ impl PanelView {
                             p.rect_stroke(cr, R_CELL, Stroke::new(1.0, Color32::from_rgb(0xbb, 0xbb, 0xbb)), egui::StrokeKind::Outside);
                         }
                         let d = a.first_day + chrono::Duration::days(k as i64);
-                        hover_tip(ui, ("heat", k), cr, format!("{} — {}", d.format("%b %-d, %Y"), money(*cost)), tips);
+                        hover_tip(ui, ("heat", k), cr, format!("{} — {}", d.format("%b %-d, %Y"), money(*cost)));
                     }
                     let ix = x0 + 13.0 * step + 18.0;
                     let big = text(p, Pos2::new(ix, body), Align2::LEFT_TOP, money(a.total), bold(26.0), TEXT);
@@ -776,9 +772,6 @@ impl PanelView {
                     }
                 };
                 let button = |id: &str, br: Rect, tip: &str| -> (bool, bool) {
-                    if !tips {
-                        return (false, false);
-                    }
                     let resp = ui.interact(br, egui::Id::NULL.with("ai").with(("awake", id)), Sense::click());
                     if resp.hovered() {
                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
