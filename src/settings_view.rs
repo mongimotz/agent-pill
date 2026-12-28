@@ -393,7 +393,21 @@ impl SettingsView {
                 }
 
                 hr(ui);
-                h2(ui, "Widgets");
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Widgets").font(sb(12.5)).color(Color32::from_rgb(0xd8, 0xd8, 0xdc)));
+                    if !self.undo_stack.is_empty() {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if button(ui, "Undo") {
+                                if let Some(prev) = self.undo_stack.pop() {
+                                    self.s.widgets = prev;
+                                    ch = true;
+                                }
+                            }
+                        });
+                    }
+                });
+                ui.add_space(10.0);
                 let (w_ch, w_anim) = self.widget_editor(ui, snap);
                 ch |= w_ch;
                 anim |= w_anim;
@@ -723,7 +737,7 @@ impl SettingsView {
         let top = ui.cursor().min.y;
         let inner_x = x0 + PANEL_PAD;
         let inner_w = outer_w - 2.0 * PANEL_PAD;
-        let grid_top = top + PANEL_PAD + 32.0;
+        let grid_top = top + PANEL_PAD;
         let col_w = (inner_w - GRID_GAP) / 2.0;
 
         let vis_widgets: Vec<Widget> = visible_indices.iter().map(|&idx| self.s.widgets[idx].clone()).collect();
@@ -740,24 +754,6 @@ impl SettingsView {
         let island = Rect::from_min_max(Pos2::new(x0, top), Pos2::new(x0 + outer_w, bottom));
         p.rect_filled(island, R_PANEL, Color32::BLACK);
         p.rect_stroke(island, R_PANEL, Stroke::new(1.0, BORDER), egui::StrokeKind::Inside);
-        p.text(Pos2::new(x0 + PANEL_PAD + 4.0, top + PANEL_PAD + 12.0), Align2::LEFT_CENTER, "AI Agents", bold(15.0), TEXT);
-
-        // Undo button on the top right of the preview when undo history exists
-        if !self.undo_stack.is_empty() {
-            let ur = Rect::from_min_size(Pos2::new(x0 + outer_w - PANEL_PAD - 52.0, top + PANEL_PAD), Vec2::new(52.0, 22.0));
-            let resp = ui.interact(ur, egui::Id::NULL.with("ai").with("undo_btn"), Sense::click());
-            p.rect_filled(ur, R_CONTROL_INNER, if resp.hovered() { Color32::from_rgb(0x2e, 0x2e, 0x33) } else { Color32::from_rgb(0x1f, 0x1f, 0x22) });
-            p.text(ur.center(), Align2::CENTER_CENTER, "Undo", reg(11.5), if resp.hovered() { TEXT } else { DIM });
-            if resp.hovered() {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            }
-            if resp.clicked() {
-                if let Some(prev) = self.undo_stack.pop() {
-                    self.s.widgets = prev;
-                    changed = true;
-                }
-            }
-        }
 
         if vis_widgets.is_empty() {
             p.text(Pos2::new(island.center().x, grid_top + 18.0), Align2::CENTER_CENTER, "No widget selected.", reg(12.0), DIM);

@@ -12,7 +12,7 @@ use egui::text::{LayoutJob, TextWrapping};
 use egui::{Align2, Color32, CursorIcon, FontId, Painter, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 
 pub const WIDTH: f32 = 540.0;
-const HEAD_H: f32 = 38.0;
+const HEAD_H: f32 = 22.0;
 const MON_EN: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 pub enum Action {
@@ -245,11 +245,10 @@ impl PanelView {
             self.scroll += diff * 0.35;
         }
 
-        // Keep the header pinned at the top while only the widget grid scrolls cleanly below it.
+        // Keep the compact top bar pinned while the widget grid scrolls cleanly below it.
         let header_bottom = PANEL_PAD + HEAD_H;
-        let hy = PANEL_PAD + 14.0;
-        text(&painter, Pos2::new(PANEL_PAD + 4.0, hy), Align2::LEFT_CENTER, "AI Agents", bold(18.0), TEXT);
-        let dots = Rect::from_center_size(Pos2::new(WIDTH - PANEL_PAD - 4.0 - 14.0, hy), Vec2::new(30.0, 24.0));
+        let hy = PANEL_PAD + 6.0;
+        let dots = Rect::from_center_size(Pos2::new(WIDTH - PANEL_PAD - 16.0, hy), Vec2::new(28.0, 20.0));
         let (hover, clicked, pointer) = ui.ctx().input(|i| (i.pointer.hover_pos(), i.pointer.primary_clicked(), i.pointer.interact_pos()));
         let dots_hover = hover.is_some_and(|h| dots.contains(h));
         text(&painter, dots.center(), Align2::CENTER_CENTER, "⋯", reg(18.0), if dots_hover || self.menu { TEXT } else { DIM });
