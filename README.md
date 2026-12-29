@@ -8,7 +8,7 @@
 
 A small pill in the Windows taskbar that shows what your coding agents do. I was inspired by the Dynamic Island that [Vorssaint](https://github.com/vorssaint/vorssaint-utils) builds into the macOS notch, and wanted the same on Windows.
 
-It reads Claude Code, Codex, OpenCode and the Antigravity CLI (`agy`).
+It reads usage from Claude Code, Codex CLI, OpenCode, Antigravity (`agy`), Muse Code, GitHub Copilot and Pi. Grok Build, Kiro and fx are only detected so far, without usage.
 
 - **Pill**: sits in the taskbar, left of the tray.
   - While an agent works: the agent's logo and a timer.
@@ -20,13 +20,14 @@ It reads Claude Code, Codex, OpenCode and the Antigravity CLI (`agy`).
   - running sessions and hourly trend
   - models and projects
   - a 13-week activity grid
-  - period (···): today, 7 days, 30 days or all time
+  - top bar: period (today, 7 days, 30 days or all time), refresh limits, save history, settings and quit
 - **Alerts**: a task is finished, you are near a plan limit, or you pass a daily API value budget.
 - **Keep awake** (card in the panel): keeps the PC and its screens on for 30 minutes to 8 hours, or until you turn it off. A cup in the pill shows that it is on.
   - While an agent works, the PC does not sleep (the screens can). Settings turns this off.
   - **Screens off** keeps the PC awake with dark screens. Mouse movement, notifications and input from programs do not bring them back. A key or click does.
   - **Go to bed** turns the screens off and lets the agents finish. 10 minutes after the last one is done, the PC sleeps. A key or click cancels it.
-- **Settings** (right-click the pill, or ··· in the panel): which agents and cards to show and in which order, what the pill shows and where, alerts, price updates.
+- **Widgets**: every card in the panel is a widget. In Settings, drag it where you want it, and click its size badge or drag its corner to resize it. Ctrl+Z undoes a change.
+- **Settings** (right-click the pill, or the settings button in the panel): which agents and widgets to show, what the pill shows and where, alerts, price updates.
 - **Light**: one native Rust program, no WebView or browser engine. About 11 MB of memory when idle, about 20 MB with the panel open.
 
 **API value** is what the same tokens would cost at API list prices. Your plan charges a fixed price instead.
@@ -45,11 +46,16 @@ Everything is read locally. Prompts and replies are not stored.
 |---|---|
 | Claude Code usage, sessions | `~/.claude/projects/**/*.jsonl` |
 | Claude plan limits | Claude Code's control protocol (`get_usage`, the same data as `/usage`). No model request. |
-| Codex usage, sessions, limits | `~/.codex/sessions/**/*.jsonl` (`token_count` events) |
+| Codex CLI usage, sessions, limits | `~/.codex/sessions/**/*.jsonl` (`token_count` events) |
 | OpenCode usage, sessions | `~/.local/share/opencode/opencode.db` (read-only) |
-| Antigravity CLI usage, sessions | `~/.gemini/antigravity-cli/conversations/*.db` (read-only). The format is not documented; the fields were worked out from real files. |
-| Antigravity CLI limits | `agy usage --json` (Gemini and Claude quota groups; the Claude group shows only once used) |
+| Antigravity usage, sessions | `~/.gemini/antigravity-cli/conversations/*.db` (read-only). The format is not documented; the fields were worked out from real files. |
+| Antigravity limits | `agy usage --json` (Gemini and Claude quota groups; the Claude group shows only once used) |
+| Muse Code usage, sessions | `~/.local/share/muse/sessions/**/session.jsonl` |
+| GitHub Copilot usage, sessions | `~/.copilot/session-state/**/events.jsonl` |
+| Pi usage, sessions | `~/.pi/agent/sessions/**/*.jsonl` |
 | API prices | [OpenRouter's public model list](https://openrouter.ai/api/v1/models), downloaded once a day to `%LOCALAPPDATA%\agent-pill\`. A copy ships with the app (`scripts/update_prices.py`). Long-context rates and 1-hour cache writes are priced. |
+
+Plan limits are saved and shown right away at the next start. Agent Pill starts Claude Code or `agy` to check them only after you have used that agent, or when you press refresh.
 
 ## Download
 
