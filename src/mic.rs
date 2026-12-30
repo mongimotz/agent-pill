@@ -1,7 +1,7 @@
 //! Records the default microphone as 16 kHz mono, in memory only.
 
-use std::sync::atomic::{AtomicU32, AtomicU8, Ordering::SeqCst};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::Win32::Media::Audio::*;
@@ -15,11 +15,17 @@ const RUN: u8 = 0;
 const FINISH: u8 = 1;
 const DISCARD: u8 = 2;
 
-/// Loudness of the last moment, 0 to 5 bars.
-static LEVEL: AtomicU32 = AtomicU32::new(0);
+pub const BANDS: usize = 9;
+/// Samples per spectrum (32 ms).
+const WINDOW: usize = 512;
+/// Band edges in Hz, wider towards the top like hearing.
+const EDGES: [f32; BANDS + 1] = [90.0, 180.0, 300.0, 460.0, 700.0, 1050.0, 1600.0, 2400.0, 3700.0, 6000.0];
 
-pub fn level() -> u8 {
-    LEVEL.load(SeqCst) as u8
+/// Loudness per frequency band of the last moment, low to high, 0 to 255.
+static SPECTRUM: Mutex<[u8; BANDS]> = Mutex::new([0; BANDS]);
+
+pub fn spectrum() -> [u8; BANDS] {
+    *SPECTRUM.lock().unwrap()
 }
 
 pub struct Recording {
@@ -28,7 +34,7 @@ pub struct Recording {
 }
 
 pub fn start() -> Recording {
-    LEVEL.store(0, SeqCst);
+    *SPECTRUM.lock().unwrap() = [0; BANDS];
     let stop = Arc::new(AtomicU8::new(RUN));
     let s = stop.clone();
     let thread = std::thread::spawn(move || unsafe {
@@ -85,6 +91,8 @@ unsafe fn record(stop: &AtomicU8) -> windows::core::Result<Vec<i16>> {
     client.Start()?;
     let mut out: Vec<i16> = Vec::with_capacity(RATE * 30);
     let mut until: Option<Instant> = None;
+    let mut meter = Meter::new();
+    let mut measured = 0;
     loop {
         match stop.load(SeqCst) {
             DISCARD => return Ok(vec![]),
@@ -106,8 +114,10 @@ unsafe fn record(stop: &AtomicU8) -> windows::core::Result<Vec<i16>> {
             }
             capture.ReleaseBuffer(frames)?;
         }
-        let recent = &out[out.len().saturating_sub(RATE / 10)..];
-        LEVEL.store(bars(rms(recent)) as u32, SeqCst);
+        if out.len() >= measured + RATE / 40 {
+            measured = out.len();
+            *SPECTRUM.lock().unwrap() = meter.next(&out[out.len().saturating_sub(WINDOW)..]);
+        }
     }
     let _ = client.Stop();
     Ok(out)
@@ -120,10 +130,50 @@ fn rms(s: &[i16]) -> f32 {
     (s.iter().map(|&x| (x as f32 / 32768.0).powi(2)).sum::<f32>() / s.len() as f32).sqrt()
 }
 
-/// One bar per 8 dB, from -54 dB.
-fn bars(rms: f32) -> u8 {
-    let db = 20.0 * rms.max(1e-6).log10();
-    ((db + 54.0) / 8.0).ceil().clamp(0.0, 5.0) as u8
+/// The moving bars: they jump up with the voice and fall back slowly.
+struct Meter {
+    /// One turn of the cosine, so that the transform needs no trigonometry.
+    cos: Vec<f32>,
+    shown: [f32; BANDS],
+}
+
+impl Meter {
+    fn new() -> Meter {
+        Meter { cos: (0..WINDOW).map(|i| (std::f32::consts::TAU * i as f32 / WINDOW as f32).cos()).collect(), shown: [0.0; BANDS] }
+    }
+
+    fn next(&mut self, samples: &[i16]) -> [u8; BANDS] {
+        let now = self.bands(samples);
+        for (s, n) in self.shown.iter_mut().zip(now) {
+            *s = if n > *s { *s + (n - *s) * 0.7 } else { *s + (n - *s) * 0.25 };
+        }
+        self.shown.map(|v| (v * 255.0) as u8)
+    }
+
+    /// Loudness per band, 0 to 1.
+    fn bands(&self, samples: &[i16]) -> [f32; BANDS] {
+        if samples.len() < WINDOW {
+            return [0.0; BANDS];
+        }
+        // Hann window
+        let x: Vec<f32> = samples[..WINDOW].iter().zip(&self.cos).map(|(&s, c)| s as f32 / 32768.0 * (0.5 - 0.5 * c)).collect();
+        std::array::from_fn(|b| {
+            let bin = |hz: f32| (hz * WINDOW as f32 / RATE as f32).round() as usize;
+            let power: f32 = (bin(EDGES[b])..bin(EDGES[b + 1]))
+                .map(|k| {
+                    let (mut re, mut im) = (0.0, 0.0);
+                    for (n, v) in x.iter().enumerate() {
+                        re += v * self.cos[k * n % WINDOW];
+                        im += v * self.cos[(k * n + WINDOW / 4) % WINDOW];
+                    }
+                    re * re + im * im
+                })
+                .sum();
+            let db = 10.0 * (power.max(1e-12) * (4.0 / WINDOW as f32).powi(2)).log10();
+            // voices get quieter towards the top, about 2.5 dB per band
+            ((db + 2.5 * b as f32 + 58.0) / 40.0).clamp(0.0, 1.0)
+        })
+    }
 }
 
 /// Whisper invents sentences for silence, so silence must not reach it.
@@ -159,11 +209,27 @@ mod tests {
         assert!((RATE * 8 / 10..RATE * 13 / 10).contains(&n));
     }
 
+    fn sine(hz: f32, amp: f32) -> Vec<i16> {
+        (0..WINDOW).map(|i| ((i as f32 * std::f32::consts::TAU * hz / RATE as f32).sin() * amp * 32768.0) as i16).collect()
+    }
+
     #[test]
-    fn level_grows_with_the_loudness() {
-        assert_eq!(bars(0.0), 0);
-        assert_eq!(bars(1.0), 5);
-        let steps: Vec<u8> = [0.001, 0.004, 0.01, 0.03, 0.08, 0.2].map(bars).to_vec();
-        assert!(steps.windows(2).all(|w| w[0] <= w[1]), "{steps:?}");
+    fn each_tone_moves_its_own_bar() {
+        let m = Meter::new();
+        for b in 0..BANDS {
+            let v = m.bands(&sine((EDGES[b] * EDGES[b + 1]).sqrt(), 0.02));
+            let top = (0..BANDS).max_by(|&i, &j| v[i].total_cmp(&v[j])).unwrap();
+            assert_eq!(top, b, "{v:?}");
+        }
+    }
+
+    #[test]
+    fn bars_jump_up_and_fall_slowly() {
+        let mut m = Meter::new();
+        assert_eq!(m.next(&[0; WINDOW]), [0; BANDS]);
+        assert_eq!(m.next(&[]), [0; BANDS]);
+        let up = m.next(&sine(560.0, 0.1))[3];
+        let down = m.next(&[0; WINDOW])[3];
+        assert!(up > 100 && down > up / 2 && down < up, "{up} {down}");
     }
 }

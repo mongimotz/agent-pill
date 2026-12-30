@@ -107,6 +107,7 @@ pub struct Settings {
     pub period: String,      // "today" | "week" | "month" | "all"
     pub pill_pos: String,    // "taskbar" | "top-left" | "top-center" | "top-right"
     pub pill_when_hidden: bool,
+    pub pill_when_dictating: bool, // with a hidden taskbar and `pill_when_hidden` off
     pub pill_live: bool,
     pub pill_readout: String, // "time" | "tokens" | "limit" | "cost"
     pub pill_idle: String,    // "limits" | "spend" | "logo"
@@ -238,6 +239,7 @@ impl Default for Settings {
             period: "today".into(),
             pill_pos: "taskbar".into(),
             pill_when_hidden: true,
+            pill_when_dictating: true,
             pill_live: true,
             pill_readout: "time".into(),
             pill_idle: "limits".into(),

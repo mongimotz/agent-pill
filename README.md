@@ -29,6 +29,7 @@ It reads usage from Claude Code, Codex CLI, OpenCode, Antigravity (`agy`), Muse 
 - **Dictation** (optional, off by default): hold Right Ctrl in any app, talk, and release it. The text goes to your cursor. If no text field is active, it goes to the clipboard.
   - It runs on your PC with [whisper.cpp](https://github.com/ggml-org/whisper.cpp). Recordings and texts are not saved or sent anywhere.
   - Nothing is downloaded until you turn it on in Settings and press Download. There are four models, from 60 MB to 1.1 GB. The engine is 9 MB for the CPU or 736 MB for an NVIDIA GPU.
+  - The pill shows the spectrum of your voice while you talk. If you hide the pill together with the taskbar, it can still appear just for the dictation.
   - The model loads when you hold the key and leaves memory after 5 minutes without use.
 - **Widgets**: every card in the panel is a widget. In Settings, drag it where you want it, and click its size badge or drag its corner to resize it. Ctrl+Z undoes a change.
 - **Settings** (right-click the pill, or the settings button in the panel): which agents and widgets to show, what the pill shows and where, alerts, price updates.

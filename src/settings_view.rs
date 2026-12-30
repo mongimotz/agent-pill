@@ -467,6 +467,11 @@ impl SettingsView {
                     let mut on = self.s.pill_when_hidden;
                     row(ui, Ico::Kind("idle"), "Also when the taskbar is hidden", "Floats just above the bottom screen edge then", true, 50.0, |ui| ch |= switch(ui, &mut on));
                     self.s.pill_when_hidden = on;
+                    if self.s.dictate && !self.s.pill_when_hidden {
+                        let mut on = self.s.pill_when_dictating;
+                        row(ui, Ico::Kind("mic"), "Only while dictating", "With a hidden taskbar, the pill appears when you hold the key and goes away again", true, 50.0, |ui| ch |= switch(ui, &mut on));
+                        self.s.pill_when_dictating = on;
+                    }
                 }
                 hr(ui);
 

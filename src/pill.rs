@@ -35,8 +35,8 @@ pub enum Seg {
     Awake,
     /// Dictation: microphone.
     Mic,
-    /// Dictation: loudness, 0 to 5 bars.
-    Level(u8),
+    /// Dictation: loudness per frequency band, low to high.
+    Spectrum([u8; crate::mic::BANDS]),
     Warn,
 }
 
@@ -331,14 +331,14 @@ fn layout(mut pm: Option<&mut Pixmap>, segs: &[Seg], m: &Metrics, h: f32) -> f32
                 }
                 x += m.logo;
             }
-            Seg::Level(on) => {
+            Seg::Spectrum(bands) => {
                 let (bw, gap) = (2.5 * m.s, 2.0 * m.s);
-                for i in 0..5u8 {
+                let max = (18.0 * m.s).min(h - 8.0 * m.s).max(bw);
+                for v in bands {
                     if let Some(pm) = pm.as_deref_mut() {
-                        let bh = if i < *on { (5.0 + 2.0 * i as f32) * m.s } else { bw };
-                        let rgb = if i < *on { TEXT_RGB } else { DIM_RGB };
+                        let bh = bw + (max - bw) * *v as f32 / 255.0;
                         if let Some(bar) = rounded(x, cy - bh / 2.0, bw, bh, bw / 2.0) {
-                            pm.fill_path(&bar, &paint(rgb, 255), FillRule::Winding, Transform::identity(), None);
+                            pm.fill_path(&bar, &paint(TEXT_RGB, 255), FillRule::Winding, Transform::identity(), None);
                         }
                     }
                     x += bw + gap;
@@ -399,6 +399,7 @@ pub fn image(segs: &[Seg], h: u32) -> Option<Pixmap> {
 #[cfg(windows)]
 mod win {
     use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
     use windows::core::w;
     use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
     use windows::Win32::Graphics::Gdi::*;
@@ -463,6 +464,10 @@ mod win {
     }
     static mut LAST: Option<Last> = None;
 
+    const TICK_MS: u32 = 150;
+    const FAST_MS: u32 = 33;
+    static INTERVAL: AtomicU32 = AtomicU32::new(TICK_MS);
+
     #[allow(static_mut_refs)]
     unsafe fn tick(hwnd: HWND) {
         let Some(host) = HOST.get() else { return };
@@ -471,6 +476,11 @@ mod win {
         let scale_bits = eff_scale.to_bits();
         let m = metrics(eff_scale);
         let segs = host.segments();
+        // the spectrum needs more frames than the rest
+        let interval = if segs.iter().any(|s| matches!(s, Seg::Spectrum(_))) { FAST_MS } else { TICK_MS };
+        if INTERVAL.swap(interval, Relaxed) != interval {
+            SetTimer(Some(hwnd), 1, interval, None);
+        }
         let last = LAST.get_or_insert(Last { segs: vec![], scale_bits: 0, width: 0, rect: (0, 0, 0, 0), shown: false, ticks: 0, dib: None });
         last.ticks = last.ticks.wrapping_add(1);
         let w = if segs == last.segs && scale_bits == last.scale_bits && last.width > 0 {
@@ -572,7 +582,7 @@ mod win {
                 WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
                 class, w!("Agent Pill"), WS_POPUP, 0, 0, 1, 1, None, None, Some(module.into()), None,
             ).ok()?;
-            SetTimer(Some(hwnd), 1, 150, None);
+            SetTimer(Some(hwnd), 1, TICK_MS, None);
             tick(hwnd);
             Some(hwnd)
         }
@@ -598,7 +608,7 @@ mod tests {
             Seg::Gauge { provider: 2, primary_pct: 50, primary_warn: false, secondary_pct: None, secondary_warn: false, live: true, dimmed: false },
             Seg::Awake,
             Seg::Mic,
-            Seg::Level(3),
+            Seg::Spectrum([0, 60, 255, 120, 30, 90, 200, 10, 0]),
             Seg::Warn,
         ];
         for scale in [1.0, 1.5, 2.0] {

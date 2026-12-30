@@ -191,7 +191,7 @@ fn dictation_segments(s: dictate::Status) -> Option<Vec<Seg>> {
     use dictate::Status;
     match s {
         Status::Idle => None,
-        Status::Listening(since) => Some(vec![Seg::Mic, Seg::Level(mic::level()), Seg::Text(clock(since.elapsed().as_millis() as i64), pill::TEXT_RGB)]),
+        Status::Listening(since) => Some(vec![Seg::Mic, Seg::Spectrum(mic::spectrum()), Seg::Text(clock(since.elapsed().as_millis() as i64), pill::TEXT_RGB)]),
         Status::Busy => Some(vec![Seg::Mic, Seg::Text("Transcribing…".into(), pill::TEXT_RGB)]),
         Status::Note { text, warn: false, .. } => Some(vec![Seg::Mic, Seg::Text(text, pill::TEXT_RGB)]),
         Status::Note { text, warn: true, .. } => Some(vec![Seg::Warn, Seg::Text(text, pill::WARN_RGB)]),
@@ -1062,7 +1062,8 @@ impl pill::Host for PillHost {
         let screen = taskbar::primary_screen();
         let (pos, when_hidden) = {
             let s = self.state.lock().unwrap();
-            (s.settings.pill_pos.clone(), s.settings.pill_when_hidden)
+            let dictating = s.settings.pill_when_dictating && dictate::status() != dictate::Status::Idle;
+            (s.settings.pill_pos.clone(), s.settings.pill_when_hidden || dictating)
         };
         let tb_h = tb.bottom - tb.top;
         let h = ((tb_h as f64) - 12.0 * scale).clamp(20.0, 36.0 * scale) as u32;

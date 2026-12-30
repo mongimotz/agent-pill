@@ -20,7 +20,7 @@ Native Windows app in Rust (no Tauri, no WebView2). Windows only. Modelled on Vo
 - Toasts: tauri-winrt-notification with AUMID `ch.mongimotz.agent-pill`, registered in HKCU at start.
 - Claude Code: streamed responses repeat with the same `message.id` (keep the largest copy). Resumed sessions copy old responses into new files, so ids are deduplicated globally (hash set), not only among recent lines. Turn ends with `system/turn_duration`; `claude -p` only writes `stop_reason: end_turn`. Project = folder of the first record (sessions can `cd`).
 - `settings.rs`: `%APPDATA%\agent-pill\settings.json`. `history.rs`: per-device daily totals; per day the logs win unless the saved day has more tokens (logs deleted). Periods and activity use saved + fresh + other devices; today's hourly trend uses only local logs.
-- Auto-hiding taskbar: in taskbar mode the pill floats above the screen edge while the taskbar is hidden (setting `pill_when_hidden`).
+- Auto-hiding taskbar: in taskbar mode the pill floats above the screen edge while the taskbar is hidden (setting `pill_when_hidden`). With that off, `pill_when_dictating` still shows it during a dictation.
 - Build: `cargo build --release`. Install: `scripts/install.ps1` (stops the running app first, since the exe is locked).
 - Autostart: `autostart.rs`, HKCU `...\CurrentVersion\Run` value "Agent Pill" (switch in Settings; install.ps1 sets the same value). On start the path is refreshed if enabled.
 - Release: push tag `vX.Y.Z` (match Cargo.toml version) → `.github/workflows/release.yml` builds and publishes `agent-pill.exe`. License MIT.
