@@ -113,6 +113,7 @@ pub struct Settings {
     pub pill_idle: String,    // "limits" | "spend" | "logo"
     pub awake_agents: bool,   // keep the PC (not the screens) awake while agents work
     pub dictate: bool,
+    pub dictate_paused: bool,   // button in the panel
     pub dictate_key: String,    // `dictate::KEYS`
     pub dictate_lang: String,   // `dictate::LANGUAGES`
     pub dictate_engine: String, // "gpu" | "cpu"
@@ -245,6 +246,7 @@ impl Default for Settings {
             pill_idle: "limits".into(),
             awake_agents: true,
             dictate: false,
+            dictate_paused: false,
             dictate_key: "rctrl".into(),
             dictate_lang: "auto".into(),
             dictate_engine: if nvidia { "gpu" } else { "cpu" }.into(),

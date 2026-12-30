@@ -107,12 +107,12 @@ static KEY: AtomicUsize = AtomicUsize::new(0);
 static RUNNING: Mutex<Option<u32>> = Mutex::new(None);
 static EVENTS: Mutex<Option<Sender<Event>>> = Mutex::new(None);
 
-/// Applies the settings. Dictation runs only when it is on and everything is downloaded.
+/// Applies the settings. Dictation runs only when it is on, not paused and everything is downloaded.
 pub fn configure(s: &Settings) {
     let mut running = RUNNING.lock().unwrap();
     *CONFIG.lock().unwrap() = Config { engine: s.dictate_engine.clone(), model: s.dictate_model.clone(), lang: s.dictate_lang.clone() };
     KEY.store(KEYS.iter().position(|k| k.id == s.dictate_key).unwrap_or(0), SeqCst);
-    let want = s.dictate && speech::ready(&s.dictate_engine, &s.dictate_model);
+    let want = s.dictate && !s.dictate_paused && speech::ready(&s.dictate_engine, &s.dictate_model);
     if want && running.is_none() {
         let (tx, rx) = channel();
         *EVENTS.lock().unwrap() = Some(tx);
@@ -402,6 +402,33 @@ mod tests {
         assert_eq!(play(&shortcut), [Event::Start, Event::Cancel]);
         let again = [&shortcut[..], &[(true, true), (true, false)]].concat();
         assert_eq!(play(&again), [Event::Start, Event::Cancel, Event::Start, Event::Stop]);
+    }
+
+    /// Needs dictation to be downloaded on this PC. Opens the microphone for a moment, inserts nothing.
+    #[test]
+    #[ignore]
+    fn pausing_ends_the_engine() {
+        let engines = || {
+            let out = std::process::Command::new("tasklist").args(["/FI", "IMAGENAME eq whisper-server.exe", "/NH"]).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).matches("whisper-server").count()
+        };
+        let before = engines();
+        // F8: its release is never taken as lost, so nothing gets transcribed
+        let on = Settings { dictate: true, dictate_key: "f8".into(), ..Settings::default() };
+        configure(&on);
+        let send = |e| EVENTS.lock().unwrap().as_ref().expect("not running").send(e).unwrap();
+        send(Event::Start);
+        std::thread::sleep(Duration::from_millis(1500));
+        let held = engines();
+        send(Event::Cancel);
+        std::thread::sleep(Duration::from_millis(200));
+        let idle = engines();
+        configure(&Settings { dictate_paused: true, ..on });
+        std::thread::sleep(Duration::from_millis(500));
+        let paused = engines();
+        println!("engines: before {before}, held {held}, idle {idle}, paused {paused}");
+        assert_eq!((held, idle, paused), (before + 1, before + 1, before));
+        assert!(EVENTS.lock().unwrap().is_none() && RUNNING.lock().unwrap().is_none());
     }
 
     /// Holds the real Right Ctrl for a moment, then cancels with F24.

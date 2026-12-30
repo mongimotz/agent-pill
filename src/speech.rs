@@ -62,6 +62,8 @@ pub const MODELS: [Piece; 4] = [
     },
 ];
 
+/// When updating the GPU engine, check that the zip contains `cublas64_*.dll`. The CUDA 11.8 zip
+/// of b5454 does not and silently runs on the CPU.
 pub const ENGINES: [Piece; 2] = [
     Piece {
         id: "gpu",

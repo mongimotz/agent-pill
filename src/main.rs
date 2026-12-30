@@ -852,6 +852,7 @@ impl App {
         let (pw, ppp) = (win.w, win.ppp);
         let mut actions = vec![];
         view.awake = awake::state();
+        view.dictation = (settings.dictate && speech::ready(&settings.dictate_engine, &settings.dictate_model)).then_some(settings.dictate_paused);
         win.frame(
             |ui| view.ui(ui, &snap, &settings, room, &mut actions),
             |h| panel_place(&state, pw, h, ppp),
@@ -883,6 +884,18 @@ impl App {
                 save_settings(&self.state, s.clone());
                 if let Some((_, v)) = self.settings.as_mut() {
                     v.s = s;
+                }
+            }
+            Do::Panel(panel::Action::PauseDictation(paused)) => {
+                let mut s = self.state.lock().unwrap().settings.clone();
+                s.dictate_paused = paused;
+                save_settings(&self.state, s);
+                if let Some((_, v)) = self.settings.as_mut() {
+                    v.s.dictate_paused = paused;
+                }
+                if let Some((w, _)) = self.panel.as_mut() {
+                    w.want_frame();
+                    schedule(w);
                 }
             }
             Do::Panel(panel::Action::Awake(a)) => {

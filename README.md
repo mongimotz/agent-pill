@@ -20,7 +20,7 @@ It reads usage from Claude Code, Codex CLI, OpenCode, Antigravity (`agy`), Muse 
   - running sessions and hourly trend
   - models and projects
   - a 13-week activity grid
-  - top bar: period (today, 7 days, 30 days or all time), refresh limits, save history, settings and quit
+  - top bar: period (today, 7 days, 30 days or all time), refresh limits, save history, pause dictation (once it is set up), settings and quit
 - **Alerts**: a task is finished, you are near a plan limit, or you pass a daily API value budget.
 - **Keep awake** (card in the panel): keeps the PC and its screens on for 30 minutes to 8 hours, or until you turn it off. A cup in the pill shows that it is on.
   - While an agent works, the PC does not sleep (the screens can). Settings turns this off.
@@ -30,7 +30,7 @@ It reads usage from Claude Code, Codex CLI, OpenCode, Antigravity (`agy`), Muse 
   - It runs on your PC with [whisper.cpp](https://github.com/ggml-org/whisper.cpp). Recordings and texts are not saved or sent anywhere.
   - Nothing is downloaded until you turn it on in Settings and press Download. There are four models, from 60 MB to 1.1 GB. The engine is 9 MB for the CPU or 736 MB for an NVIDIA GPU.
   - The pill shows the spectrum of your voice while you talk. If you hide the pill together with the taskbar, it can still appear just for the dictation.
-  - The model loads when you hold the key and leaves memory after 5 minutes without use.
+  - The model loads when you hold the key and leaves memory after 5 minutes without use. The microphone button in the panel pauses dictation and frees the memory at once.
 - **Widgets**: every card in the panel is a widget. In Settings, drag it where you want it, and click its size badge or drag its corner to resize it. Ctrl+Z undoes a change.
 - **Settings** (right-click the pill, or the settings button in the panel): which agents and widgets to show, what the pill shows and where, alerts, price updates.
 - **Light**: one native Rust program, no WebView or browser engine. About 11 MB of memory when idle, about 20 MB with the panel open.

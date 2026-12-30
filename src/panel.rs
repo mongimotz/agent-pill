@@ -26,6 +26,7 @@ pub enum Action {
     Awake(Awake),
     ScreensOff,
     GoToBed,
+    PauseDictation(bool),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -51,6 +52,8 @@ pub struct PanelView {
     scroll: f32,
     scroll_target: f32,
     pub awake: crate::awake::State,
+    /// Paused or not. None: dictation is off or not downloaded.
+    pub dictation: Option<bool>,
 }
 
 struct Ctx<'a> {
@@ -279,23 +282,28 @@ impl PanelView {
             }
         }
 
-        // Right half: 4 direct action buttons (Refresh limits, Save history, Settings, Quit)
+        // Right half: direct action buttons (Refresh limits, Save history, Dictation if set up, Settings, Quit)
         let act_bar = Rect::from_min_size(Pos2::new(PANEL_PAD + col_w + GRID_GAP, PANEL_PAD), Vec2::new(col_w, BAR_H));
         painter.rect_filled(act_bar, R_CARD, CARD);
         let any_refreshing = snap.providers.iter().any(|pr| pr.refreshing);
-        let btn_specs = [
+        let mut btn_specs = vec![
             ("sync", if any_refreshing { "Checking limits…" } else { "Refresh limits" }),
             ("save", "Save history now"),
             ("settings", "Settings"),
             ("power", "Quit Agent Pill"),
         ];
+        match self.dictation {
+            Some(false) => btn_specs.insert(2, ("mic", "Pause dictation: frees the GPU memory, the key does nothing")),
+            Some(true) => btn_specs.insert(2, ("mic_off", "Dictation is paused. Click to resume")),
+            None => {}
+        }
         let act_w = (act_bar.width() - 4.0) / btn_specs.len() as f32;
         for (k, (ic, tip)) in btn_specs.iter().enumerate() {
             let br = Rect::from_min_size(
                 Pos2::new(act_bar.min.x + 2.0 + k as f32 * act_w, act_bar.min.y + 2.0),
                 Vec2::new(act_w, BAR_H - 4.0),
             );
-            let disabled = k == 0 && any_refreshing;
+            let disabled = *ic == "sync" && any_refreshing;
             let hov = !disabled && hover.is_some_and(|h| br.contains(h));
             if hov {
                 painter.rect_filled(br, R_CARD - 2.0, Color32::from_rgb(0x2a, 0x2a, 0x2e));
@@ -303,7 +311,7 @@ impl PanelView {
             }
             let ic_col = if disabled {
                 BLUE
-            } else if hov {
+            } else if hov || *ic == "mic" {
                 TEXT
             } else {
                 DIM
@@ -311,11 +319,13 @@ impl PanelView {
             icon(&painter, ic, Rect::from_center_size(br.center(), Vec2::splat(13.5)), ic_col);
             hover_tip(ui, ("topact", k), br, *tip);
             if clicked && pointer.is_some_and(|q| br.contains(q)) {
-                match k {
-                    0 if !any_refreshing => actions.push(Action::RefreshLimits(None)),
-                    1 => actions.push(Action::SaveHistory),
-                    2 => actions.push(Action::Settings),
-                    3 => actions.push(Action::Quit),
+                match *ic {
+                    "sync" if !any_refreshing => actions.push(Action::RefreshLimits(None)),
+                    "save" => actions.push(Action::SaveHistory),
+                    "mic" => actions.push(Action::PauseDictation(true)),
+                    "mic_off" => actions.push(Action::PauseDictation(false)),
+                    "settings" => actions.push(Action::Settings),
+                    "power" => actions.push(Action::Quit),
                     _ => {}
                 }
             }
@@ -855,11 +865,15 @@ mod tests {
     use super::*;
 
     fn click(at: Pos2) -> Vec<Action> {
+        click_with(at, None)
+    }
+
+    fn click_with(at: Pos2, dictation: Option<bool>) -> Vec<Action> {
         let ctx = egui::Context::default();
         ctx.set_fonts(crate::host::fonts());
         let mut s = Settings::default();
         s.widgets.retain(|w| w.id == "awake");
-        let mut view = PanelView::default();
+        let mut view = PanelView { dictation, ..Default::default() };
         let mut actions = vec![];
         let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
         for (i, events) in [vec![], vec![egui::Event::PointerMoved(at)], vec![press(true)], vec![press(false)]].into_iter().enumerate() {
@@ -870,6 +884,19 @@ mod tests {
             out.textures_delta.clear();
         }
         actions
+    }
+
+    #[test]
+    fn dictation_button_shows_only_when_set_up() {
+        let left = WIDTH / 2.0 + GRID_GAP / 2.0;
+        let width = WIDTH - PANEL_PAD - left;
+        // the middle one of n buttons
+        let at = |k: f32, n: f32| Pos2::new(left + width * (k + 0.5) / n, PANEL_PAD + BAR_H / 2.0);
+        assert!(matches!(click_with(at(2.0, 5.0), Some(false))[..], [Action::PauseDictation(true)]));
+        assert!(matches!(click_with(at(2.0, 5.0), Some(true))[..], [Action::PauseDictation(false)]));
+        assert!(matches!(click_with(at(3.0, 5.0), Some(true))[..], [Action::Settings]));
+        assert!(matches!(click(at(2.0, 4.0))[..], [Action::Settings]));
+        assert!(matches!(click(at(1.0, 4.0))[..], [Action::SaveHistory]));
     }
 
     #[test]

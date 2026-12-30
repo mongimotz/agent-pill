@@ -686,7 +686,10 @@ impl SettingsView {
             50.0,
             |ui| ch |= switch(ui, &mut on),
         );
-        self.s.dictate = on;
+        if self.s.dictate != on {
+            self.s.dictate = on;
+            self.s.dictate_paused = false;
+        }
         if self.s.dictate {
             let mut k = self.s.dictate_key.clone();
             row(ui, Ico::Kind("pill"), "Key", "", true, 200.0, |ui| {
@@ -725,8 +728,12 @@ impl SettingsView {
             };
             ("Not ready yet", sub, Some(("Download", Action::DictationDownload)))
         } else if v.disk > 0 {
-            let title = if self.s.dictate { "✓ Ready" } else { "Dictation files" };
-            (title, format!("Engine and models: {on_disk}"), Some(("Remove all", Action::DictationRemove)))
+            let (title, extra) = match (self.s.dictate, self.s.dictate_paused) {
+                (true, true) => ("Paused", " Resume with the microphone button in the panel."),
+                (true, false) => ("✓ Ready", ""),
+                (false, _) => ("Dictation files", ""),
+            };
+            (title, format!("Engine and models: {on_disk}{extra}"), Some(("Remove all", Action::DictationRemove)))
         } else {
             return ch;
         };

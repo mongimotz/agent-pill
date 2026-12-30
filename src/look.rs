@@ -409,9 +409,12 @@ pub fn icon(p: &Painter, kind: &str, r: Rect, c: Color32) {
                 line(p, &b, pts, closed, 2.0, c);
             }
         }
-        "mic" => {
+        "mic" | "mic_off" => {
             for (pts, closed) in MIC {
                 line(p, &b, pts, closed, 2.0, c);
+            }
+            if kind == "mic_off" {
+                line(p, &b, &[(3.5, 3.0), (20.5, 21.0)], false, 2.0, c);
             }
         }
         "bed" => {
