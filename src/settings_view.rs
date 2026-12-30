@@ -1,11 +1,13 @@
 //! The settings window: provider management, resizable free-placement widget
 //! editor with live reflow and Ctrl+Z undo, pill preferences, alerts, and limits.
 
+use crate::dictate;
 use crate::host::{bold, reg, sb};
 use crate::layout::{self, Widget};
 use crate::look::*;
 use crate::providers::{self, LimitSource, PROVIDERS};
 use crate::settings::Settings;
+use crate::speech;
 use crate::stats::{Snapshot, PERIODS};
 use egui::{Align, Align2, Color32, CursorIcon, Layout, Margin, Pos2, Rect, Sense, Stroke, Ui, UiBuilder, Vec2};
 use std::collections::HashMap;
@@ -16,6 +18,9 @@ pub enum Action {
     OpenFolder(String),
     SaveHistory,
     RefreshLimits(Option<u8>),
+    DictationDownload,
+    DictationCancel,
+    DictationRemove,
     Close,
 }
 
@@ -36,6 +41,7 @@ struct ResizeState {
 
 pub struct SettingsView {
     pub s: Settings,
+    pub dictation: dictate::View,
     dir: String,
     drag: Option<DragState>,
     resize: Option<ResizeState>,
@@ -215,6 +221,10 @@ fn hint(ui: &mut Ui, t: &str, center: bool) {
     ui.add_space(2.0);
 }
 
+fn bytes(n: u64) -> String {
+    if n >= 1_000_000_000 { format!("{:.1} GB", n as f64 / 1e9) } else { format!("{:.0} MB", n as f64 / 1e6) }
+}
+
 fn ago(ms: i64) -> String {
     let m = ((now_ms() - ms) as f64 / 60000.0).round() as i64;
     if m < 1 { "just now".into() } else if m < 60 { format!("{m} min ago") } else { format!("{} h ago", (m as f64 / 60.0).round()) }
@@ -232,6 +242,7 @@ impl SettingsView {
         SettingsView {
             dir: s.history_dir.clone(),
             s,
+            dictation: Default::default(),
             drag: None,
             resize: None,
             provider_drag: None,
@@ -303,6 +314,8 @@ impl SettingsView {
 
         root.ctx().request_repaint_after(if animating || self.drag.is_some() || self.resize.is_some() {
             std::time::Duration::from_millis(16)
+        } else if self.dictation.download.running {
+            std::time::Duration::from_millis(300)
         } else {
             std::time::Duration::from_secs(2)
         });
@@ -497,6 +510,9 @@ impl SettingsView {
                 self.s.pill_idle = v;
                 hr(ui);
 
+                ch |= self.dictation_rows(ui, actions);
+                hr(ui);
+
                 h2(ui, "Alerts");
                 let mut on = self.s.finish_alert;
                 row(ui, Ico::Kind("check"), "When a task is done", "", false, 50.0, |ui| ch |= switch(ui, &mut on));
@@ -649,6 +665,74 @@ impl SettingsView {
                 hint(ui, "Last known limits are cached locally so startup stays fast. Harnesses are only queried after you start using them, or when you press Refresh.", false);
             });
         (ch, anim)
+    }
+
+    fn dictation_rows(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) -> bool {
+        let mut ch = false;
+        let v = self.dictation.clone();
+        h2(ui, "Dictation");
+        let mut on = self.s.dictate;
+        row(
+            ui,
+            Ico::Kind("mic"),
+            "Dictate anywhere",
+            "Hold a key, talk, then release it. The text goes to your cursor, or to the clipboard if no text field is active. Nothing you say leaves this PC or is saved.",
+            false,
+            50.0,
+            |ui| ch |= switch(ui, &mut on),
+        );
+        self.s.dictate = on;
+        if self.s.dictate {
+            let mut k = self.s.dictate_key.clone();
+            row(ui, Ico::Kind("pill"), "Key", "", true, 200.0, |ui| {
+                ch |= select(ui, "dkey", &mut k, &dictate::KEYS.map(|k| (k.id.to_string(), k.name.to_string())));
+            });
+            self.s.dictate_key = k;
+            let mut l = self.s.dictate_lang.clone();
+            row(ui, Ico::Kind("now"), "Language", "A fixed language is more reliable for short sentences", true, 200.0, |ui| {
+                ch |= select(ui, "dlang", &mut l, &dictate::LANGUAGES.map(|(k, t)| (k.to_string(), t.to_string())));
+            });
+            self.s.dictate_lang = l;
+            if v.nvidia {
+                let mut e = self.s.dictate_engine.clone();
+                row(ui, Ico::Kind("models"), "Run on", "The GPU is many times faster, but its engine is a large download", true, 200.0, |ui| {
+                    ch |= seg(ui, &mut e, &speech::ENGINES.map(|e| (e.id, e.name)));
+                });
+                self.s.dictate_engine = e;
+            }
+            let mut m = self.s.dictate_model.clone();
+            row(ui, Ico::Kind("activity"), "Model", speech::model(&m).note, true, 200.0, |ui| {
+                ch |= select(ui, "dmodel", &mut m, &speech::MODELS.map(|m| (m.id.to_string(), format!("{} ({})", m.name, bytes(m.size)))));
+            });
+            self.s.dictate_model = m;
+        }
+
+        let d = &v.download;
+        let on_disk = if v.disk > 0 { format!("{} on this PC.", bytes(v.disk)) } else { String::new() };
+        let (title, sub, act) = if d.running {
+            let pct = d.done as f64 / d.total.max(1) as f64 * 100.0;
+            let sub = if d.unpacking { "Unpacking the engine…".to_string() } else { format!("{} of {} ({pct:.0}%)", bytes(d.done), bytes(d.total)) };
+            ("Downloading", sub, Some(("Cancel", Action::DictationCancel)))
+        } else if self.s.dictate && v.missing > 0 {
+            let sub = match &d.error {
+                Some(e) => format!("⚠ {e}"),
+                None => format!("Needs {} once: the whisper.cpp engine from GitHub and the model from Hugging Face. {on_disk}", bytes(v.missing)),
+            };
+            ("Not ready yet", sub, Some(("Download", Action::DictationDownload)))
+        } else if v.disk > 0 {
+            let title = if self.s.dictate { "✓ Ready" } else { "Dictation files" };
+            (title, format!("Engine and models: {on_disk}"), Some(("Remove all", Action::DictationRemove)))
+        } else {
+            return ch;
+        };
+        row(ui, Ico::Kind("folder"), title, &sub, true, 120.0, |ui| {
+            if let Some((label, action)) = act {
+                if button(ui, label) {
+                    actions.push(action);
+                }
+            }
+        });
+        ch
     }
 
     fn provider_row(

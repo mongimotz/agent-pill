@@ -335,6 +335,14 @@ pub const CUP: [(&[(f32, f32)], bool); 4] = [
     (&[(13.0, 2.5), (13.0, 5.5)], false),
 ];
 
+/// Microphone in the 24-unit design box, also drawn by the pill: (points, closed).
+pub const MIC: [(&[(f32, f32)], bool); 4] = [
+    (&[(9.0, 6.0), (9.8, 3.6), (12.0, 2.6), (14.2, 3.6), (15.0, 6.0), (15.0, 11.0), (14.2, 13.3), (12.0, 14.2), (9.8, 13.3), (9.0, 11.0)], true),
+    (&[(5.0, 11.0), (5.8, 14.3), (8.3, 17.0), (12.0, 18.0), (15.7, 17.0), (18.2, 14.3), (19.0, 11.0)], false),
+    (&[(12.0, 18.0), (12.0, 21.5)], false),
+    (&[(8.5, 21.5), (15.5, 21.5)], false),
+];
+
 /// Small line icons.
 pub fn icon(p: &Painter, kind: &str, r: Rect, c: Color32) {
     let b = Box24 { r };
@@ -398,6 +406,11 @@ pub fn icon(p: &Painter, kind: &str, r: Rect, c: Color32) {
         }
         "awake" => {
             for (pts, closed) in CUP {
+                line(p, &b, pts, closed, 2.0, c);
+            }
+        }
+        "mic" => {
+            for (pts, closed) in MIC {
                 line(p, &b, pts, closed, 2.0, c);
             }
         }

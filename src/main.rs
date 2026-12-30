@@ -3,13 +3,16 @@
 mod agy;
 mod autostart;
 mod awake;
+mod dictate;
 mod gfx;
 mod history;
 mod host;
+mod insert;
 mod layout;
 mod limits;
 mod logos;
 mod look;
+mod mic;
 mod panel;
 mod pill;
 mod prices;
@@ -18,6 +21,7 @@ mod providers;
 mod screenshots;
 mod settings;
 mod settings_view;
+mod speech;
 mod stats;
 mod taskbar;
 mod usage;
@@ -179,6 +183,18 @@ fn pill_segments(s: &Settings, d: &PillData) -> Vec<Seg> {
             if segs.is_empty() { vec![Seg::Logo(CLAUDE)] } else { segs }
         }
         _ => vec![Seg::Logo(CLAUDE)],
+    }
+}
+
+/// While dictation is active it takes the place of the normal content.
+fn dictation_segments(s: dictate::Status) -> Option<Vec<Seg>> {
+    use dictate::Status;
+    match s {
+        Status::Idle => None,
+        Status::Listening(since) => Some(vec![Seg::Mic, Seg::Level(mic::level()), Seg::Text(clock(since.elapsed().as_millis() as i64), pill::TEXT_RGB)]),
+        Status::Busy => Some(vec![Seg::Mic, Seg::Text("Transcribing…".into(), pill::TEXT_RGB)]),
+        Status::Note { text, warn: false, .. } => Some(vec![Seg::Mic, Seg::Text(text, pill::TEXT_RGB)]),
+        Status::Note { text, warn: true, .. } => Some(vec![Seg::Warn, Seg::Text(text, pill::WARN_RGB)]),
     }
 }
 
@@ -725,6 +741,7 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 
 fn save_settings(state: &State, s: Settings) {
     let _ = s.save();
+    dictate::configure(&s);
     let mut sh = state.lock().unwrap();
     sh.settings = s;
     sh.settings_changed = true;
@@ -847,6 +864,7 @@ impl App {
         let snap = self.state.lock().unwrap().snapshot.clone();
         let Some((win, view)) = self.settings.as_mut() else { return vec![] };
         let mut actions = vec![];
+        view.dictation = dictate::view(&view.s);
         win.frame(
             |ui| {
                 view.ui(ui, &snap, &mut actions);
@@ -897,6 +915,19 @@ impl App {
             Do::Settings(settings_view::Action::OpenFolder(p)) => {
                 let _ = std::fs::create_dir_all(&p);
                 let _ = std::process::Command::new("explorer").arg(p).spawn();
+            }
+            Do::Settings(settings_view::Action::DictationDownload) => {
+                let s = self.state.lock().unwrap().settings.clone();
+                let state = self.state.clone();
+                speech::download(&s.dictate_engine, &s.dictate_model, move || {
+                    let s = state.lock().unwrap().settings.clone();
+                    dictate::configure(&s);
+                });
+            }
+            Do::Settings(settings_view::Action::DictationCancel) => speech::cancel_download(),
+            Do::Settings(settings_view::Action::DictationRemove) => {
+                let s = self.state.lock().unwrap().settings.clone();
+                dictate::remove_files(&s);
             }
             Do::Settings(settings_view::Action::Close) | Do::CloseSettings => {
                 if let Some((w, _)) = self.settings.take() {
@@ -1019,7 +1050,7 @@ struct PillHost {
 impl pill::Host for PillHost {
     fn segments(&self) -> Vec<Seg> {
         let s = self.state.lock().unwrap();
-        let mut segs = pill_segments(&s.settings, &s.pill);
+        let mut segs = dictation_segments(dictate::status()).unwrap_or_else(|| pill_segments(&s.settings, &s.pill));
         if awake::state().active() {
             segs.push(Seg::Awake);
         }
@@ -1124,6 +1155,8 @@ fn main() {
     std::thread::spawn(move || limits_worker_loop(s2, w2));
 
     awake::start();
+    let s = state.lock().unwrap().settings.clone();
+    dictate::configure(&s);
     host::register(Some(window_proc));
     APP.with(|a| {
         *a.borrow_mut() = Some(App {

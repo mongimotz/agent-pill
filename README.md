@@ -26,6 +26,10 @@ It reads usage from Claude Code, Codex CLI, OpenCode, Antigravity (`agy`), Muse 
   - While an agent works, the PC does not sleep (the screens can). Settings turns this off.
   - **Screens off** keeps the PC awake with dark screens. Mouse movement, notifications and input from programs do not bring them back. A key or click does.
   - **Go to bed** turns the screens off and lets the agents finish. 10 minutes after the last one is done, the PC sleeps. A key or click cancels it.
+- **Dictation** (optional, off by default): hold Right Ctrl in any app, talk, and release it. The text goes to your cursor. If no text field is active, it goes to the clipboard.
+  - It runs on your PC with [whisper.cpp](https://github.com/ggml-org/whisper.cpp). Recordings and texts are not saved or sent anywhere.
+  - Nothing is downloaded until you turn it on in Settings and press Download. There are four models, from 60 MB to 1.1 GB. The engine is 9 MB for the CPU or 736 MB for an NVIDIA GPU.
+  - The model loads when you hold the key and leaves memory after 5 minutes without use.
 - **Widgets**: every card in the panel is a widget. In Settings, drag it where you want it, and click its size badge or drag its corner to resize it. Ctrl+Z undoes a change.
 - **Settings** (right-click the pill, or the settings button in the panel): which agents and widgets to show, what the pill shows and where, alerts, price updates.
 - **Light**: one native Rust program, no WebView or browser engine. About 11 MB of memory when idle, about 20 MB with the panel open.
@@ -53,6 +57,7 @@ Everything is read locally. Prompts and replies are not stored.
 | Muse Code usage, sessions | `~/.local/share/muse/sessions/**/session.jsonl` |
 | GitHub Copilot usage, sessions | `~/.copilot/session-state/**/events.jsonl` |
 | Pi usage, sessions | `~/.pi/agent/sessions/**/*.jsonl` |
+| Dictation (only if you turn it on) | The default microphone, while you hold the key. Engine from whisper.cpp's GitHub releases, models from [Hugging Face](https://huggingface.co/ggerganov/whisper.cpp), both stored in `%LOCALAPPDATA%\agent-pill\dictation`. |
 | API prices | [OpenRouter's public model list](https://openrouter.ai/api/v1/models), downloaded once a day to `%LOCALAPPDATA%\agent-pill\`. A copy ships with the app (`scripts/update_prices.py`). Long-context rates and 1-hour cache writes are priced. |
 
 Plan limits are saved and shown right away at the next start. Agent Pill starts Claude Code or `agy` to check them only after you have used that agent, or when you press refresh.

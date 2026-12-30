@@ -33,6 +33,11 @@ pub enum Seg {
     Sep,
     /// The PC is kept awake.
     Awake,
+    /// Dictation: microphone.
+    Mic,
+    /// Dictation: loudness, 0 to 5 bars.
+    Level(u8),
+    Warn,
 }
 
 /// What the app tells the pill.
@@ -160,10 +165,10 @@ fn draw_warn(pm: &mut Pixmap, x: f32, cy: f32, size: f32) {
     }
 }
 
-fn draw_cup(pm: &mut Pixmap, x: f32, cy: f32, size: f32) {
+fn draw_lines(pm: &mut Pixmap, icon: &[(&[(f32, f32)], bool)], x: f32, cy: f32, size: f32) {
     let k = size / 24.0;
     let stroke = Stroke { width: (2.0 * k).max(1.0), line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() };
-    for (pts, closed) in crate::look::CUP {
+    for &(pts, closed) in icon {
         let mut pb = PathBuilder::new();
         for (i, (u, v)) in pts.iter().enumerate() {
             let (px, py) = (x + u * k, cy - size / 2.0 + v * k);
@@ -316,7 +321,33 @@ fn layout(mut pm: Option<&mut Pixmap>, segs: &[Seg], m: &Metrics, h: f32) -> f32
             }
             Seg::Awake => {
                 if let Some(pm) = pm.as_deref_mut() {
-                    draw_cup(pm, x, cy, m.logo);
+                    draw_lines(pm, &crate::look::CUP, x, cy, m.logo);
+                }
+                x += m.logo;
+            }
+            Seg::Mic => {
+                if let Some(pm) = pm.as_deref_mut() {
+                    draw_lines(pm, &crate::look::MIC, x, cy, m.logo);
+                }
+                x += m.logo;
+            }
+            Seg::Level(on) => {
+                let (bw, gap) = (2.5 * m.s, 2.0 * m.s);
+                for i in 0..5u8 {
+                    if let Some(pm) = pm.as_deref_mut() {
+                        let bh = if i < *on { (5.0 + 2.0 * i as f32) * m.s } else { bw };
+                        let rgb = if i < *on { TEXT_RGB } else { DIM_RGB };
+                        if let Some(bar) = rounded(x, cy - bh / 2.0, bw, bh, bw / 2.0) {
+                            pm.fill_path(&bar, &paint(rgb, 255), FillRule::Winding, Transform::identity(), None);
+                        }
+                    }
+                    x += bw + gap;
+                }
+                x -= gap;
+            }
+            Seg::Warn => {
+                if let Some(pm) = pm.as_deref_mut() {
+                    draw_warn(pm, x, cy, m.logo);
                 }
                 x += m.logo;
             }
@@ -566,6 +597,9 @@ mod tests {
             Seg::Sep,
             Seg::Gauge { provider: 2, primary_pct: 50, primary_warn: false, secondary_pct: None, secondary_warn: false, live: true, dimmed: false },
             Seg::Awake,
+            Seg::Mic,
+            Seg::Level(3),
+            Seg::Warn,
         ];
         for scale in [1.0, 1.5, 2.0] {
             let m = metrics(scale);

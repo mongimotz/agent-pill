@@ -111,6 +111,11 @@ pub struct Settings {
     pub pill_readout: String, // "time" | "tokens" | "limit" | "cost"
     pub pill_idle: String,    // "limits" | "spend" | "logo"
     pub awake_agents: bool,   // keep the PC (not the screens) awake while agents work
+    pub dictate: bool,
+    pub dictate_key: String,    // `dictate::KEYS`
+    pub dictate_lang: String,   // `dictate::LANGUAGES`
+    pub dictate_engine: String, // "gpu" | "cpu"
+    pub dictate_model: String,  // `speech::MODELS`
     pub finish_alert: bool,
     pub finish_min_s: i64,
     pub limit_alert: bool,
@@ -222,6 +227,7 @@ fn complete_widgets(widgets: &mut Vec<Widget>, legacy_cards: &[LegacyCard], prov
 
 impl Default for Settings {
     fn default() -> Self {
+        let nvidia = crate::speech::has_nvidia();
         Settings {
             providers: [true; N],
             provider_order: DEFAULT_PROVIDER_ORDER,
@@ -236,6 +242,11 @@ impl Default for Settings {
             pill_readout: "time".into(),
             pill_idle: "limits".into(),
             awake_agents: true,
+            dictate: false,
+            dictate_key: "rctrl".into(),
+            dictate_lang: "auto".into(),
+            dictate_engine: if nvidia { "gpu" } else { "cpu" }.into(),
+            dictate_model: if nvidia { "turbo" } else { "small" }.into(),
             finish_alert: true,
             finish_min_s: 60,
             limit_alert: true,
@@ -323,5 +334,13 @@ mod tests {
         assert!(!back.providers[OPENCODE as usize]);
         assert!(back.providers[CLAUDE as usize]);
         assert_eq!(back.widgets, s.widgets);
+    }
+
+    #[test]
+    fn dictation_is_off_for_new_and_old_settings() {
+        assert!(!Settings::default().dictate);
+        let old: Settings = serde_json::from_str(r#"{"pill_pos": "taskbar"}"#).unwrap();
+        assert!(!old.dictate);
+        assert_eq!(old.dictate_key, "rctrl");
     }
 }
